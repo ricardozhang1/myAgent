@@ -66,6 +66,9 @@ class SessionRepo:
             (answer, Jsonb(citations), id),
         )
 
+    async def turn_status(self, connection: AsyncConnection, id: UUID, status: str) -> None:
+        await connection.execute("UPDATE turns SET status=%s WHERE id=%s", (status, id))
+
     async def touch(self, connection: AsyncConnection, id: UUID, status: str) -> None:
         await connection.execute(
             "UPDATE sessions SET status = %s, updated_at = now() WHERE id = %s", (status, id)
@@ -74,7 +77,7 @@ class SessionRepo:
     async def fail(self, connection: AsyncConnection, session_id: UUID, code: str) -> None:
         await connection.execute(
             "UPDATE turns SET status = 'failed', error_code = %s, finished_at = now() "
-            "WHERE session_id = %s AND status = 'running'",
+            "WHERE session_id = %s AND status IN ('running','awaiting_approval')",
             (code, session_id),
         )
 

@@ -154,12 +154,34 @@ class KnowledgeService:
                 logger.warning("Knowledge cleanup failed (%s)", type(failure).__name__)
 
     async def import_document(
-        self, kb_id: UUID, title: str, content: str, source: str, *, owner_id: UUID
+        self,
+        kb_id: UUID,
+        title: str,
+        content: str,
+        source: str,
+        *,
+        owner_id: UUID,
+        document_id: UUID | None = None,
     ) -> Document:
-        id = uuid4()
+        id = document_id or uuid4()
         async with self.operation(id) as deadline, self.exclusive(id):
             kb = await self.base(kb_id, owner_id=owner_id)
             self.configured(kb)
+            if document_id is not None:
+                async with self.connections() as conn:
+                    existing = await self.repo.document(conn, kb_id, id)
+                if existing is not None:
+                    if (existing.title, existing.content, existing.source) != (
+                        title,
+                        content,
+                        source,
+                    ):
+                        raise KnowledgeError("document_busy", "入库标识已绑定其他内容。", id)
+                    if existing.status == "ready":
+                        return existing
+                    raise KnowledgeError(
+                        "document_busy", "审批入库记录已存在，请查询并显式重试索引。", id
+                    )
             splitter = RecursiveCharacterTextSplitter(
                 chunk_size=CHUNKING["chunk_size"], chunk_overlap=CHUNKING["chunk_overlap"]
             )
@@ -186,6 +208,22 @@ class KnowledgeService:
                 if isinstance(error, Exception):
                     raise converted from None
                 raise
+
+    async def import_approved(
+        self,
+        kb_id: UUID,
+        title: str,
+        content: str,
+        source: str,
+        *,
+        owner_id: UUID,
+        scope: tuple[UUID, ...],
+        document_id: UUID,
+    ) -> Document:
+        self.check_scope(kb_id, scope)
+        return await self.import_document(
+            kb_id, title, content, source, owner_id=owner_id, document_id=document_id
+        )
 
     def validate_vectors(self, vectors: list[list[float]], count: int, dimension: int) -> None:
         if len(vectors) != count or any(

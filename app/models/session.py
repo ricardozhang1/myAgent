@@ -9,7 +9,7 @@ from uuid import UUID
 class Session:
     id: UUID
     thread_id: str
-    status: Literal["active", "needs_recovery"]
+    status: Literal["active", "needs_recovery", "awaiting_approval"]
     knowledge_base_ids: tuple[UUID, ...] = ()
     owner_id: UUID | None = None
 
@@ -23,7 +23,7 @@ class PublicMessage:
 
 @dataclass(frozen=True)
 class AgentEvent:
-    kind: Literal["delta", "tool", "result"]
+    kind: Literal["delta", "tool", "result", "interrupt"]
     data: dict[str, object]
 
 
@@ -34,3 +34,5 @@ class KnowledgeContext:
     evidence: dict[str, dict[str, str]] = field(default_factory=dict)
     model_calls: int = 0
     owner_id: UUID | None = None
+    write_requested: bool = False
+    approved_import: dict | None = None

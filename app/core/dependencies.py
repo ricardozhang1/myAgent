@@ -18,6 +18,7 @@ from app.agent.runtime import AgentRuntime
 from app.agent.skills import create_skill_tools, discover_skills
 from app.agent.tools.files import create_file_tools
 from app.agent.tools.knowledge import create_knowledge_tools
+from app.agent.tools.knowledge_write import create_knowledge_write_tool
 from app.core.config import Settings
 from app.core.model_clients import create_chat_model, create_embeddings
 from app.repos.health_repo import HealthRepo
@@ -107,6 +108,9 @@ def application_lifespan(
                     app.state.knowledge_service.search, app.state.knowledge_service.read_document
                 )
                 tools += create_skill_tools(skills)
+                tools.append(
+                    create_knowledge_write_tool(app.state.knowledge_service.import_approved)
+                )
                 agent = AgentRuntime(
                     build_agent(
                         create_chat_model(settings),
