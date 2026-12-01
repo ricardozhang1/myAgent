@@ -112,12 +112,15 @@ class MemoryRepo:
     async def complete(self, conn, id, answer, citations):
         self.turns[id].update(status="completed", answer=answer, citations=citations)
 
+    async def turn_status(self, conn, id, status):
+        self.turns[id]["status"] = status
+
     async def touch(self, conn, id, status):
         self.sessions[id] = replace(self.sessions[id], status=status)
 
     async def fail(self, conn, id, code):
         for turn in self.turns.values():
-            if turn["session_id"] == id and turn["status"] == "running":
+            if turn["session_id"] == id and turn["status"] in {"running", "awaiting_approval"}:
                 turn.update(status="failed", code=code)
 
     async def running_sessions(self, conn):

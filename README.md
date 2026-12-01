@@ -2,7 +2,7 @@
 
 基于 FastAPI + LangChain 的 Agent / RAG HTTP 服务。按 Router、Controller、Service、Agent、Repo、Model、View 分层；PostgreSQL 保存业务数据和官方 checkpoint，Milvus 负责向量检索。
 
-**当前阶段：M1–M5 及 M6.1 认证与资源归属隔离已完成。支持持久化会话、Agent/SSE、文本知识入库与检索、可追溯引用，以及运行时技能、上下文压缩和按调用者隔离的会话/知识访问。**
+**当前阶段：M1–M5、M6.1 认证/归属及 M6.2 知识入库审批已完成。支持持久化会话、Agent/SSE、文本知识入库与检索、可追溯引用，以及运行时技能、上下文压缩和按调用者隔离的会话/知识访问。**
 
 ## 本地启动
 
@@ -39,7 +39,7 @@ PYTOKEN
 
 新会话和知识库自动归创建者所有；文档与片段继承知识库归属，没有共享/管理员旁路接口。访问他人的资源与不存在的资源统一返回 404；会话创建、执行前和每次 Agent 知识工具调用都会验证知识库归属。请求不能自行指定 owner、thread_id 或工具权限。
 
-已有数据库先显式迁移至 `0003`。旧会话/知识库的 `owner_id` 为 NULL，任何调用者均无法访问；经运维确认后在同一事务中分配给正确的调用者。下面是**整库旧数据确属同一调用者**时的模板，执行前替换 UUID 并核对数据；多用户数据须逐项分配：
+已有数据库先显式迁移至最新 head（包含 `0003` 归属和 `0004` 审批）。旧会话/知识库的 `owner_id` 为 NULL，任何调用者均无法访问；经运维确认后在同一事务中分配给正确的调用者。下面是**整库旧数据确属同一调用者**时的模板，执行前替换 UUID 并核对数据；多用户数据须逐项分配：
 
 ```sql
 BEGIN;
@@ -66,7 +66,7 @@ Embedding 维度记录为服务端配置，必须匹配模型实际输出；为�
 uv run --locked python -m scripts.init_checkpoint
 ```
 
-此命令会创建/更新官方 checkpoint 表。业务表由独立 Alembic 迁移管理，`0001` 创建 `sessions` 和 `turns`，`0002` 创建三张知识表，`0003` 为会话/知识库添加归属字段；应用启动不自动执行结构升级。Alembic 只读进程环境中的 `DATABASE_URL`，不会读取 `.env`：
+此命令会创建/更新官方 checkpoint 表。业务表由独立 Alembic 迁移管理，`0001` 创建 `sessions` 和 `turns`，`0002` 创建三张知识表，`0003` 为会话/知识库添加归属字段，`0004` 增加审批表和暂停状态；应用启动不自动执行结构升级。Alembic 只读进程环境中的 `DATABASE_URL`，不会读取 `.env`：
 
 ```sh
 uv run --locked --group migration alembic history
@@ -87,13 +87,13 @@ curl -N http://127.0.0.1:8000/api/v1/sessions/<session-id>/messages/stream \
 curl -s http://127.0.0.1:8000/api/v1/sessions/<session-id>/messages -H "Authorization: Bearer $MYAGENT_TOKEN"
 ```
 
-JSON 问答使用同一路径去掉 `/stream`。SSE 的 `delta`/`tool` 是进度，只有 `done` 表示 checkpoint 与公开结果都已提交；`error` 表示失败。未收到终止事件时先查询历史，不自动重发。失败/取消会话返回 409，创建新会话继续；已完成会话可在应用重建后续聊。
+JSON 问答使用同一路径去掉 `/stream`。SSE 的 `delta`/`tool` 是进度，`done` 表示 checkpoint 与公开问答都已提交，`interrupt` 表示已持久化、等待知识入库审批；`error` 表示失败。未收到终止事件时先查询历史，不自动重发。失败/取消会话返回 409，创建新会话继续；已完成会话可在应用重建后续聊。
 
 可选配置 `WORKSPACE_ROOT` 启用 `read_file`、`glob`，未配置时不登记文件工具。工具仅允许工作区相对路径，拒绝符号链接、`.env*`、常见私钥及凭据目录；`CREDENTIAL_DIRECTORIES` 为额外拒绝的目录名称 JSON 数组。每次输出最多 20000 字符，glob 扫描最多 2 秒；文件 I/O 在线程中执行，取消等待不强制终止底层线程。服务只运行一个 worker，单轮 120 秒、最多 20 次模型调用、每会话最多 50 轮。
 
 ## 文本知识库与直接检索
 
-配置 PostgreSQL、Milvus 和独立 embedding 客户端，显式迁移到 `0003` 后可使用知识接口，无需配置聊天模型：
+配置 PostgreSQL、Milvus 和独立 embedding 客户端，显式迁移到最新 head 后可使用知识接口，无需配置聊天模型：
 
 ```sh
 curl -s http://127.0.0.1:8000/api/v1/knowledge-bases \
@@ -125,6 +125,35 @@ curl -N http://127.0.0.1:8000/api/v1/sessions/<session-id>/messages/stream \
 创建请求最多 20 个知识库 ID，去重后固定到会话；默认空范围用于通用对话。Service 在创建和每轮执行前核对知识库及索引配置。Agent 使用官方 `ToolRuntime` 上下文与动态提示词获取范围摘要，通过 `search_knowledge` 搜索，必要时用 `read_document` 补读锚点及前后各一个片段；范围检查和 PG 可见性校验均由知识 Service 执行。工具输出最多 20000 字符，超限使本轮失败。
 
 回答使用 `[n]` 引用本轮实际返回的证据；Service 拒绝未知或历史沿用编号，只保存回答实际引用的来源。JSON、SSE `done.citations` 与公开历史中的引用一致。SSE 增量为预览，无效引用以 `error` 结束且不进入成功历史。来源校验不证明每句话的语义正确性；真实模型的检索与回答质量需另行评估。
+
+## Agent 知识入库审批
+
+Agent 可调用 `import_knowledge(proposal)` 提出文本入库请求，proposal 包含 knowledge_base_id、title、content、source。范围限定为当前会话的知识库，每轮最多一次独立提案；目标必须归当前调用者所有。工具使用官方 HITL 暂停，审批前不会创建文档。
+
+JSON 问答暂停时返回 202，例如 `{"session_id":"…","status":"awaiting_approval","approval_id":"…","expires_at":"…"}`；SSE 以同字段的 `interrupt` 结束，不发 done。此时请求已结束，执行锁已释放，普通新消息返回 409。只有最终完成问答才进入公开历史。
+
+会话所有者通过以下接口查看、处理审批，均要求原有 Bearer Token：
+
+- `GET /api/v1/sessions/<session-id>/approval`：最近一项审批。
+- `GET /api/v1/sessions/<session-id>/approvals/<approval-id>`：指定审批；返回完整待写 action、有效期、决定状态及预分配 document_id，供用户核对。此处显式展示待审批正文，SSE 不自动输出正文。
+- `POST /api/v1/sessions/<session-id>/approvals/<approval-id>/resume`：提交 `{"decision":"approve"}` 或 `{"decision":"reject"}`，恢复同一轮并返回最终 JSON。
+- 同一路径增加 `/stream`：使用 SSE 恢复。
+
+```sh
+curl -s http://127.0.0.1:8000/api/v1/sessions/<session-id>/approvals/<approval-id> \
+  -H "Authorization: Bearer $MYAGENT_TOKEN"
+curl -N http://127.0.0.1:8000/api/v1/sessions/<session-id>/approvals/<approval-id>/resume/stream \
+  -H "Authorization: Bearer $MYAGENT_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"decision":"approve"}'
+```
+
+提案快照不可由客户端编辑，只可原样批准或拒绝；15 分钟后过期（查看/决定时检查），过期返回 410 并将该轮失败、阻断会话续聊。重复决定返回 409；他人查询/决定返回 404。决定会核对持久化中断、工具调用及原始参数，写入时再次验证 owner 与范围。拒绝由官方 middleware 跳过工具并通知模型继续回答。
+
+等待审批不占用 120 秒执行时间；剩余时长、模型调用次数（含摘要）和本轮证据在暂停时持久化，恢复后继续共用每轮 20 次预算。应用重启可恢复尚未决定的审批。已经接受的决定不会被重复执行；恢复执行中断后转 needs_recovery，不自动重放。
+
+批准表示允许写入，最终问答与知识写入不是跨 PG/Milvus/checkpoint 的单一事务：入库可能成功而后续回答或公开提交失败。通过审批中的固定 document_id 查询文档；失败索引沿用现有 `/index` 显式重试接口。相同审批复用同一 document_id，已有相同 ready 文档直接返回，未完成记录不自动另建一份。不能因没收到 done 就重新发送入库请求。
+
+部署前显式迁移至 `0004`。降级会删除审批记录，并把暂停轮次转换为失败；此后不能恢复其 checkpoint。当前支持的写操作为文本知识入库，其他写工具、Shell 与通用任务恢复仍待具体需求。
 
 ## 运行时技能与上下文压缩
 

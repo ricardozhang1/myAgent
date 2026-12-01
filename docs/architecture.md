@@ -1,6 +1,6 @@
 # 分层架构与参考实现映射
 
-更新日期：2026-12-01。状态：M1–M5 与 M6.1 认证/归属已实现，包含 Agent 知识工具、引用、运行时技能与上下文压缩。技术路线为 FastAPI + LangChain + PostgreSQL + Milvus。以下分层规则替代原有 MVC 职责定义，所有新增逻辑必须遵守。
+更新日期：2026-12-01。状态：M1–M5 与 M6.1 认证/归属及 M6.2 知识入库审批已实现，包含 Agent 知识工具、引用、运行时技能与上下文压缩。技术路线为 FastAPI + LangChain + PostgreSQL + Milvus。以下分层规则替代原有 MVC 职责定义，所有新增逻辑必须遵守。
 
 ## 分层职责与调用方向
 
@@ -106,7 +106,7 @@ app/
 
 `services/session_service.py` 是会话业务入口，调用 `agent/runtime.py` 与 `repos/session_repo.py`；`services/knowledge_service.py` 同时供 HTTP 与知识工具使用，并协调 PG、embedding 和 Milvus。Model 中的数据结构独立于 LangChain 与数据库客户端。没有参数的健康接口无需创建空 Controller；提示词随 Agent 模块维护，按实际管理需求拆分。
 
-业务迁移采用 Alembic，目录为 `migrations/`，配置为根目录 `alembic.ini`，版本记录为 `alembic_version`。已建立环境与模板，`0001` 创建 sessions/turns；`0002` 创建三张知识表，`0003` 增加会话与知识库的可空 owner_id。迁移依赖位于 `migration` 组；SQLAlchemy 只用于迁移连接和 DDL，业务数据访问仍优先使用 psycopg 异步 SQL，不引入泛型 Repository 基类。
+业务迁移采用 Alembic，目录为 `migrations/`，配置为根目录 `alembic.ini`，版本记录为 `alembic_version`。已建立环境与模板，`0001` 创建 sessions/turns；`0002` 创建三张知识表，`0003` 增加会话与知识库的可空 owner_id；`0004` 增加 knowledge_approvals 和 awaiting_approval 状态。迁移依赖位于 `migration` 组；SQLAlchemy 只用于迁移连接和 DDL，业务数据访问仍优先使用 psycopg 异步 SQL，不引入泛型 Repository 基类。
 
 迁移是独立运维命令，通过 psycopg 3 同步连接 PG，不在 FastAPI 启动或请求事件循环中执行。连接串只从进程环境 `DATABASE_URL` 读取，格式为 `postgresql://`，转换为 SQLAlchemy 的 `postgresql+psycopg` 方言；离线 `--sql` 不读取凭据或连接数据库。行为依据为 [Alembic 教程](https://alembic.sqlalchemy.org/en/latest/tutorial.html)、[离线 SQL 生成](https://alembic.sqlalchemy.org/en/latest/offline.html)及 [SQLAlchemy psycopg 方言](https://docs.sqlalchemy.org/en/20/dialects/postgresql.html#module-sqlalchemy.dialects.postgresql.psycopg)。
 
@@ -232,3 +232,13 @@ M3 的管理 HTTP 接口由调用者显式导入知识，不登记为 Agent 写�
 - 会话 Service 的认证资源检查先于 busy/状态查询；只有成功占用本轮锁的请求才可释放它。知识重试/删除在占用锁前校验库与文档归属，锁内再读取状态。未授权请求不能观察他人忙碌状态或写入运行记录。
 - `KnowledgeContext.owner_id` 在每轮由会话 Service 注入，Agent 知识工具仅把该可信值传给注入的 search/read callable，不向模型暴露 owner 参数，不导入 Service/Repo 实现。每次知识 Service 调用同时检查 owner、固定范围和 PG 可见性；checkpointer 的 thread 标识仍由已授权会话生成/提供，不接受 HTTP 指定。
 - 健康和 OpenAPI 保持公开，业务认证未配置时返回 503，已配置但凭据无效时返回 401；跨 owner/NULL 资源与未知资源同为 404。只读工作区和技能仍为所有登记身份共享的服务端能力；本次不引入角色、ACL 分享、个人工作区、HTTP 审批、多实例或外部身份服务。
+
+## M6.2 已落地决策（2026-12-01）
+
+- `agent/approval.py` 注册官方 [HumanInTheLoopMiddleware](https://docs.langchain.com/oss/python/langchain/human-in-the-loop)，采用 per_call 模式和 approve/reject 决策。只在登记 import_knowledge 工具时装配，工具循环、interrupt 持久化和 Command 恢复全部交给官方图。原生 after_model 限定一次独立写提案；不自建 Hook 总线或审批引擎。
+- `models/approval.py` 定义纯提案数据和审批快照；`repos/approval_repo.py` 只保存/查询快照及条件更新。会话 Service 负责身份、范围、有效期、状态和并发，事务内消费决定并将原 turn 恢复 running。core 注入 ApprovalRepo 与知识 Service 的 import_approved callable，不让 Agent 导入 Service/Repo。
+- `agent/tools/knowledge_write.py` 使用 ToolRuntime 取得可信 owner、scope、批准的参数/工具调用标识和固定 document_id，核对后调用知识 Service。知识 Service 复用原入库流程，增加服务端指定 document_id 的稳定写入入口；相同 ready 文档复用，不自动重试未完成数据或重建分块。没有新队列、重试框架或通用插件系统。
+- `AgentRuntime` 在 astream 完全结束后才报告内部 interrupt，SessionService 随后持久化审批和暂停状态，Router/View 只公开审批 ID、有效期。查看接口明确表达完整提案，流中不输出工具原文。官方拒绝 ToolMessage 带 hitl_interrupt_decision 通知，仅此类用户拒绝允许模型继续；其他 error ToolMessage 仍使本轮失败。
+- 暂停保留同一逻辑 turn，持久化当前 evidence、model_calls、remaining_seconds；不把等待 15 分钟审批的时间算进执行预算。恢复时重新注入身份/知识范围，按同一个官方 thread_id 和精确 interrupt ID 恢复。checkpointer 与业务审批是先后提交，不宣称原子事务：审批事务失败阻断会话，不能返回暂停成功。
+- 尚未消费的审批可在新应用生命周期的连接池/saver/图中恢复。决定先消费再执行，已接受决定在中断后不会自动重放；running 启动恢复继续按失败处理。工具写入和最终问答分属不同提交边界，文档可能 ready 而公开回答失败；固定 document_id 和查询/显式索引重试提供可观察结果，不伪称“恰好一次”。
+- 0004 为审批新增独立表，外键关联 turn 且一轮一项审批。status/决定时间/决定主体及 JSON 类型有数据库约束；降级将暂停轮次安全失败并丢弃审批，保留知识文档与公开历史。未修改旧迁移或官方 checkpoint 表。

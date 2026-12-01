@@ -6,6 +6,7 @@ import re
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from time import monotonic
 from uuid import UUID, uuid4
 
@@ -16,10 +17,13 @@ from openai import APIError
 from psycopg import AsyncConnection
 from psycopg import Error as PostgresError
 from psycopg_pool import PoolTimeout
+from pydantic import ValidationError
 
 from app.agent.runtime import AgentResultError, AgentRuntime
 from app.agent.tools.files import FileToolError
+from app.models.approval import Approval, KnowledgeImport
 from app.models.session import AgentEvent, KnowledgeContext, PublicMessage, Session
+from app.repos.approval_repo import ApprovalRepo
 from app.repos.session_repo import SessionRepo
 from app.services.knowledge_service import KnowledgeError, KnowledgeService
 
@@ -56,11 +60,12 @@ def execution_error(error: Exception) -> SessionError:
 class PreparedTurn:
     session: Session
     id: UUID
-    message: str
+    message: str | None
     deadline: float
     context: KnowledgeContext
     completed: bool = False
     error_code: str = "execution_cancelled"
+    resume: dict | None = None
 
 
 class SessionService:
@@ -72,12 +77,14 @@ class SessionService:
         *,
         timeout: float = 120,
         knowledge: KnowledgeService | None = None,
+        approvals: ApprovalRepo | None = None,
     ) -> None:
         self.connections = connections
         self.repo = repo
         self.agent = agent
         self.timeout = timeout
         self.knowledge = knowledge
+        self.approvals = approvals
         self.busy: set[UUID] = set()
 
     def require_storage(self) -> None:
@@ -126,6 +133,77 @@ class SessionService:
         except (PostgresError, PoolTimeout) as error:
             raise execution_error(error) from None
 
+    async def expire_approval(
+        self, connection: AsyncConnection, session: Session, approval: Approval
+    ) -> None:
+        assert self.approvals is not None
+        if await self.approvals.decide(connection, approval.id, "expired", None):
+            await self.repo.fail(connection, session.id, "approval_expired")
+            await self.repo.touch(connection, session.id, "needs_recovery")
+
+    async def approval(
+        self, id: UUID, *, owner_id: UUID, approval_id: UUID | None = None
+    ) -> Approval:
+        self.require_storage()
+        if self.approvals is None:
+            raise SessionError("approval_not_configured", "请配置审批存储。")
+        try:
+            async with self.connections() as connection, connection.transaction():
+                session = await self.repo.get(connection, id)
+                if session is None or session.owner_id is None or session.owner_id != owner_id:
+                    raise SessionError("session_not_found", "会话不存在。")
+                approval = await self.approvals.get(connection, id, approval_id)
+                if approval is None:
+                    raise SessionError("approval_not_found", "审批不存在。")
+                if approval.status == "pending" and approval.expires_at <= datetime.now(UTC):
+                    await self.expire_approval(connection, session, approval)
+                    approval = await self.approvals.get(connection, id, approval.id)
+                return approval
+        except (PostgresError, PoolTimeout) as error:
+            raise execution_error(error) from None
+
+    async def pause_for_approval(self, turn: PreparedTurn, interruption: dict) -> Approval:
+        if self.approvals is None:
+            raise SessionError("approval_not_configured", "请配置审批存储。")
+        if turn.resume is not None:
+            raise AgentResultError("同一轮不能再次申请知识入库")
+        request = interruption["request"]
+        if request.get("name") != "import_knowledge" or set(request.get("args", {})) != {
+            "proposal"
+        }:
+            raise AgentResultError("知识入库审批格式无效")
+        try:
+            proposal = KnowledgeImport.model_validate(request["args"]["proposal"])
+        except ValidationError:
+            raise AgentResultError("知识入库提案参数无效") from None
+        self.knowledge.check_scope(proposal.knowledge_base_id, turn.context.knowledge_base_ids)
+        await self.knowledge.validate_scope(
+            (proposal.knowledge_base_id,), owner_id=turn.session.owner_id
+        )
+        approval = Approval(
+            uuid4(),
+            turn.id,
+            interruption["interrupt_id"],
+            request["tool_call_id"],
+            {"name": "import_knowledge", "args": request["args"]},
+            {
+                "evidence": turn.context.evidence,
+                "model_calls": turn.context.model_calls,
+                "remaining_seconds": max(0, turn.deadline - monotonic()),
+            },
+            uuid4(),
+            "pending",
+            datetime.now(UTC) + timedelta(minutes=15),
+        )
+        # 官方 astream 已结束，checkpoint 写入成功后才提交公开暂停状态。
+        with anyio.CancelScope(shield=True):
+            async with self.connections() as connection, connection.transaction():
+                await self.approvals.create(connection, approval)
+                await self.repo.turn_status(connection, turn.id, "awaiting_approval")
+                await self.repo.touch(connection, turn.session.id, "awaiting_approval")
+            turn.completed = True  # 已持久化暂停状态，无需按请求断连标为失败。
+        return approval
+
     async def recover(self) -> None:
         self.require_storage()
         async with self.connections() as connection, connection.transaction():
@@ -135,7 +213,12 @@ class SessionService:
 
     @asynccontextmanager
     async def prepare(
-        self, id: UUID, message: str, *, owner_id: UUID
+        self,
+        id: UUID,
+        message: str | None,
+        *,
+        owner_id: UUID,
+        resume: tuple[UUID, str] | None = None,
     ) -> AsyncIterator[PreparedTurn]:
         self.require_storage()
         turn = None
@@ -150,26 +233,112 @@ class SessionService:
                         raise SessionError("session_busy", "会话正在执行。")
                     self.busy.add(id)
                     acquired = True
-                    stats = await self.repo.stats(connection, id)
-                    if session.status == "needs_recovery" or stats["running"]:
+                    if session.status == "needs_recovery" and resume is None:
                         raise SessionError("session_needs_recovery", "会话需要恢复，请创建新会话。")
-                    if stats["count"] >= 50:
-                        raise SessionError("turn_limit_exceeded", "会话已达到 50 轮上限。")
                     if self.agent is None:
                         raise SessionError(
                             "agent_not_configured", "请配置聊天模型与官方 checkpoint。"
                         )
-                    context = await self.knowledge_context(
-                        session.knowledge_base_ids, owner_id=owner_id
-                    )
-                    turn = PreparedTurn(
-                        session, uuid4(), message, monotonic() + self.timeout, context
-                    )
-                    # 预检和 running 提交期间也须容纳断连。
-                    with anyio.CancelScope(shield=True):
-                        await self.repo.start(connection, turn.id, id, stats["count"] + 1, message)
+                    if resume is None:
+                        if session.status == "awaiting_approval":
+                            raise SessionError("approval_pending", "请先处理本轮知识入库审批。")
+                        stats = await self.repo.stats(connection, id)
+                        if stats["running"]:
+                            raise SessionError(
+                                "session_needs_recovery", "会话需要恢复，请创建新会话。"
+                            )
+                        if stats["count"] >= 50:
+                            raise SessionError("turn_limit_exceeded", "会话已达到 50 轮上限。")
+                        context = await self.knowledge_context(
+                            session.knowledge_base_ids, owner_id=owner_id
+                        )
+                        turn = PreparedTurn(
+                            session, uuid4(), message, monotonic() + self.timeout, context
+                        )
+                        with anyio.CancelScope(shield=True):
+                            await self.repo.start(
+                                connection, turn.id, id, stats["count"] + 1, message
+                            )
+                    else:
+                        if self.approvals is None:
+                            raise SessionError("approval_not_configured", "请配置审批存储。")
+                        approval = await self.approvals.get(connection, id, resume[0])
+                        if approval is None:
+                            raise SessionError("approval_not_found", "审批不存在。")
+                        if approval.status != "pending":
+                            code = (
+                                "approval_expired"
+                                if approval.status == "expired"
+                                else "approval_consumed"
+                            )
+                            raise SessionError(code, "审批已过期或已处理，不能重复执行。")
+                        if approval.expires_at <= datetime.now(UTC):
+                            await self.expire_approval(connection, session, approval)
+                        else:
+                            if session.status != "awaiting_approval":
+                                raise SessionError("approval_consumed", "会话没有可恢复的审批。")
+                            context = await self.knowledge_context(
+                                session.knowledge_base_ids, owner_id=owner_id
+                            )
+                            expected = {
+                                "interrupt_id": approval.interrupt_id,
+                                "request": {
+                                    "type": "tool_approval",
+                                    "name": "import_knowledge",
+                                    "args": approval.action["args"],
+                                    "tool_call_id": approval.tool_call_id,
+                                },
+                            }
+                            pending = await self.agent.pending(session.thread_id)
+                            if (
+                                len(pending) != 1
+                                or pending[0]["interrupt_id"] != expected["interrupt_id"]
+                                or any(
+                                    pending[0]["request"].get(key) != value
+                                    for key, value in expected["request"].items()
+                                )
+                            ):
+                                raise SessionError(
+                                    "approval_checkpoint_mismatch", "审批与持久化中断不匹配。"
+                                )
+                            saved = approval.execution_context
+                            context.evidence = saved["evidence"]
+                            context.model_calls = saved["model_calls"]
+                            context.write_requested = True
+                            decision = resume[1]
+                            if decision not in {"approve", "reject"}:
+                                raise SessionError("approval_consumed", "审批决定无效。")
+                            if decision == "approve":
+                                context.approved_import = {
+                                    "tool_call_id": approval.tool_call_id,
+                                    "document_id": str(approval.document_id),
+                                    "proposal": KnowledgeImport.model_validate(
+                                        approval.action["args"]["proposal"]
+                                    ).model_dump(mode="json"),
+                                }
+                            turn = PreparedTurn(
+                                session,
+                                approval.turn_id,
+                                None,
+                                monotonic() + saved["remaining_seconds"],
+                                context,
+                                resume={approval.interrupt_id: {"type": decision}},
+                            )
+                            with anyio.CancelScope(shield=True):
+                                if not await self.approvals.decide(
+                                    connection,
+                                    approval.id,
+                                    "approved" if decision == "approve" else "rejected",
+                                    owner_id,
+                                ):
+                                    turn = None
+                                    raise SessionError("approval_consumed", "审批已处理。")
+                                await self.repo.turn_status(connection, turn.id, "running")
+                                await self.repo.touch(connection, id, "active")
             except (PostgresError, PoolTimeout) as error:
                 raise execution_error(error) from None
+            if turn is None:
+                raise SessionError("approval_expired", "审批已过期，请创建新会话。")
             yield turn
         finally:
             try:
@@ -191,14 +360,29 @@ class SessionService:
         try:
             async with asyncio.timeout(max(0, turn.deadline - monotonic())):
                 context = turn.context
-                stream = self.agent.stream(turn.session.thread_id, turn.message, context)
+                stream = self.agent.stream(
+                    turn.session.thread_id, turn.message, context, resume=turn.resume
+                )
                 answer = None
+                interruption = None
                 async with aclosing(stream):
                     async for event in stream:
-                        if event.kind == "result":
+                        if event.kind == "interrupt":
+                            interruption = event.data
+                        elif event.kind == "result":
                             answer = event.data["answer"]
                         else:
                             yield event
+                if interruption is not None:
+                    approval = await self.pause_for_approval(turn, interruption)
+                    yield AgentEvent(
+                        "interrupt",
+                        {
+                            "approval_id": str(approval.id),
+                            "expires_at": approval.expires_at.isoformat(),
+                        },
+                    )
+                    return
                 if answer is None:
                     raise AgentResultError("缺少最终结果")
                 citations = self.citations(answer, context)

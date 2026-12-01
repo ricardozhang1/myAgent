@@ -1,5 +1,6 @@
 """会话请求的纯参数校验。"""
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -20,3 +21,8 @@ class MessageRequest(BaseModel):
         if not value.strip():
             raise ValueError("message 不能全为空白")
         return value
+
+
+class ResumeApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    decision: Literal["approve", "reject"]

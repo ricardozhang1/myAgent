@@ -51,6 +51,11 @@ async def cleanup(pool, saver, ids):
             session = await repo.get(connection, id)
             if session:
                 await saver.adelete_thread(session.thread_id)
+                await connection.execute(
+                    "DELETE FROM knowledge_approvals WHERE turn_id IN "
+                    "(SELECT id FROM turns WHERE session_id = %s)",
+                    (id,),
+                )
                 await connection.execute("DELETE FROM turns WHERE session_id = %s", (id,))
                 await connection.execute("DELETE FROM sessions WHERE id = %s", (id,))
 

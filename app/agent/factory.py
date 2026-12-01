@@ -74,7 +74,7 @@ def build_agent(
             prompt,
             *context_middleware(model, summary_trigger_tokens, summary_keep_messages, model_limit),
             ModelCallLimitMiddleware(run_limit=model_limit, exit_behavior="error"),
-            *approval_middleware(),
+            *(approval_middleware() if any(t.name == "import_knowledge" for t in tools) else []),
             public_tool_progress,
         ],
         checkpointer=checkpointer,

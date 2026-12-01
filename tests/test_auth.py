@@ -71,6 +71,15 @@ async def test_auth_unconfigured_and_openapi():
         assert response.json()["detail"]["code"] == "auth_not_configured"
         schema = client.get("/openapi.json").json()
         assert schema["components"]["securitySchemes"]["BearerAuth"]["scheme"] == "bearer"
+        resume = schema["paths"][
+            "/api/v1/sessions/{session_id}/approvals/{approval_id}/resume/stream"
+        ]["post"]
+        assert "text/event-stream" in resume["responses"]["200"]["content"]
+        assert "application/json" in resume["responses"]["410"]["content"]
+        assert (
+            "202" in schema["paths"]["/api/v1/sessions/{session_id}/messages"]["post"]["responses"]
+        )
+
         for path, operations in schema["paths"].items():
             for operation in operations.values():
                 if path.startswith("/api/"):

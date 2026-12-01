@@ -21,6 +21,7 @@ from app.agent.tools.knowledge import create_knowledge_tools
 from app.agent.tools.knowledge_write import create_knowledge_write_tool
 from app.core.config import Settings
 from app.core.model_clients import create_chat_model, create_embeddings
+from app.repos.approval_repo import ApprovalRepo
 from app.repos.health_repo import HealthRepo
 from app.repos.knowledge_repo import KnowledgeRepo
 from app.repos.session_repo import SessionRepo
@@ -127,6 +128,7 @@ def application_lifespan(
                 SessionRepo(),
                 agent,
                 knowledge=app.state.knowledge_service,
+                approvals=ApprovalRepo(),
             )
             if pool:
                 try:

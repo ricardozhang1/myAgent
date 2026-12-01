@@ -1,8 +1,8 @@
 # myAgent 项目规划
 
-更新日期：2026-12-01。当前阶段：**M1–M5、M6.1 认证与资源归属已完成；M6 其余能力仍为候选**。
+更新日期：2026-12-01。当前阶段：**M1–M5、M6.1 认证/归属与 M6.2 知识入库审批已完成；其余 M6 能力仍为候选**。
 
-M4 已完成固定会话知识范围、Agent 搜索/邻近补读和引用持久化。用户明确要求 M5 两项都做后已完成技能/压缩，并以“按推荐执行”授权本次 M6.1 调用者认证、会话归属和知识库访问控制。下列未勾选任务均未实现。已确认使用 FastAPI + LangChain、PostgreSQL 业务数据库、Milvus RAG 向量数据库。架构按最新约定分层：Router 管路由，Controller 只校验参数，Service 管业务并调用独立 Agent 与 Repo，Repo 管简单存储操作，Model 只定义数据结构；所有新增逻辑必须遵守。
+M4 已完成固定会话知识范围、Agent 搜索/邻近补读和引用持久化。用户已确认并完成 M5 技能/压缩、M6.1 认证/归属；随后确认 M6.2 Agent 文本知识入库审批，本次实现暂停、所有者决定、过期与持久化恢复。下列未勾选任务均未实现。已确认使用 FastAPI + LangChain、PostgreSQL 业务数据库、Milvus RAG 向量数据库。架构按最新约定分层：Router 管路由，Controller 只校验参数，Service 管业务并调用独立 Agent 与 Repo，Repo 管简单存储操作，Model 只定义数据结构；所有新增逻辑必须遵守。
 
 ## 本次规划调整
 
@@ -38,6 +38,8 @@ M4 已完成固定会话知识范围、Agent 搜索/邻近补读和引用持久�
 索引参考 [000106 会话消息排序索引](/Users/chaowei/Desktop/Projects/coding/golang/WeKnora/migrations/versioned/000106_messages_session_created_index.up.sql)、[000100 分块索引精简](/Users/chaowei/Desktop/Projects/coding/golang/WeKnora/migrations/versioned/000100_chunks_index_diet.up.sql)及[分块邻居查询](/Users/chaowei/Desktop/Projects/coding/golang/WeKnora/internal/application/repository/chunk.go)：根据本项目实际查询建立联合索引，唯一约束已经覆盖的前缀查询不重复建索引。
 
 ### 五张业务表的字段与约束
+
+M6.2 在首版五张业务表之外新增 knowledge_approvals（0004），并增加 awaiting_approval 状态。审批表通过 turn_id 关联会话，一轮一项，保存不可编辑提案、原生中断标识、固定 document_id、预算/证据快照、有效期与决定审计。
 
 M6.1 补充：0003 为 sessions 与 knowledge_bases 增加可空 owner_id UUID；原文档/片段通过知识库继承归属。旧行保持 NULL 隔离状态，只有运维可显式分配。没有新增账户表或对旧资源的自动授权。
 
@@ -256,10 +258,11 @@ M1–M4 完成后才验收建议的 Agent / RAG 首版；完成某个前置阶�
 
 验收：选定能力可通过 HTTP 观察；压缩后保留任务约束与必要证据。
 
-## M6：权限扩展、审批与高级 Agent（M6.1 已完成，其余候选）
+## M6：权限扩展、审批与高级 Agent（M6.1/M6.2 已完成，其余候选）
 
 - [x] M6.1：调用者认证、会话归属和知识库访问控制；固定身份与资源所有者隔离，不包含文件系统隔离、共享角色或多实例。
-- [ ] 有写入需求后采用官方 HITL 与 HTTP `interrupt/resume`，定义审批身份、过期、重复提交和恢复语义；Shell 另需执行隔离。
+- [x] M6.2：Agent 文本知识入库采用官方 HITL 与 HTTP resume，定义所有者审批、15 分钟过期、重复/并发决定和待审批重建恢复。
+- [ ] 其他写工具及 Shell：明确业务需求与权限，Shell 另需执行隔离。
 - [ ] 有实际任务后引入 task 工具和子 Agent，验证上下文、工具权限与调用预算。
 - [ ] 明确长期记忆的范围、查询/删除与隐私策略，区分 checkpoint、公开历史、RAG 知识和长期记忆。
 - [ ] 有扩容需求后再设计跨进程并发控制与中断恢复，验证后才支持多 worker/多实例。
@@ -446,3 +449,29 @@ SSE 需求调整（2026-11-29）：按用户要求将流式问答从 M5 候选�
 环境：Python 3.13.3、PostgreSQL 16、Milvus 2.6.11；聊天和 embedding 均为确定性替身，未调用真实模型或验证 Python 3.12。初次临时 Milvus 因缺少 DEPLOY_MODE=STANDALONE 退出，补充配置并确认就绪后完成上述回归；本次临时 PG/Milvus 容器及匿名卷在验收后删除。
 
 部署前仍需对目标库显式迁移至 0003、配置 token 映射并人工分配旧数据；本次未配置部署方凭据或变更其资源。认证不涵盖注册/OAuth、共享角色、配额、在途实时撤权或独立用户文件系统。M6 的审批/写工具、子 Agent、长期记忆、跨进程运行和检索增强保持候选，未自动实现。
+
+## M6.2 实现与验收记录（2026-12-01）
+
+用户确认实现 Agent 文本知识入库审批。验收行为：模型提出原样文本入库提案后暂停、未批准不写入；会话所有者可查看完整内容、批准或拒绝；到期和重复/并发决定不能写入；待决定审批跨重建恢复；HTTP JSON/SSE 与公开历史保持可观察的状态；恢复共享原轮预算和证据，复用现有知识入库流程。
+
+实现：官方 HumanInTheLoopMiddleware 的 per_call 模式只对 import_knowledge 暂停，决策限定 approve/reject；原生 after_model 限定一轮一次独立提案。Runtime 处理官方 interrupt/Command，拒绝通知采用官方 metadata 识别；不自建工具循环。Model 保存纯提案/审批数据，ApprovalRepo 保存快照与条件更新，SessionService 执行业务校验、状态、事务和时间/调用预算。Agent 只调用 core 注入的知识 Service 方法。
+
+0004 增加 knowledge_approvals，turn/session 支持 awaiting_approval。JSON 暂停为 202，SSE 终态为 interrupt；公开事件只返回 approval_id/expires_at，受认证的查看接口展示完整待写参数。审批有效期固定 15 分钟，所有者限定、checkpoint 中断/工具调用/参数绑定、重复决定消费及过期失败均在 Service 中处理。恢复沿用原 turn 与本轮 evidence、model_calls、remaining_seconds，等待不计执行时间。core 为真实应用注入审批 Repo 和经审批写工具。
+
+知识 Service 复用原分块/embedding/Milvus/PG 状态流程，为审批使用服务端固定 document_id；同内容 ready 文档复用，未完成数据需显式查询/索引重试，不自动另建。知识写入与最终回答不是分布式原子事务，已写成功但问答失败仍能通过审批 document_id 查询。已消费决定在执行失败或应用重建后不自动重放，pending 状态则允许恢复。
+
+实际验证：
+
+- `.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`：通过，60 个 Python 文件格式一致。
+- `uv lock --check --offline --cache-dir /private/tmp/myagent-uv-cache`：通过，无依赖变更。
+- `.venv/bin/alembic upgrade head --sql`、`.venv/bin/alembic downgrade 0004:0003 --sql`：通过，双向 SQL 已生成并检查。
+- 对本次独立 PostgreSQL 16 执行 `DATABASE_URL=<独立 PG> .venv/bin/alembic upgrade head`：通过 0001–0004。另插入临时 awaiting_approval 会话/轮次/审批，再 `downgrade 0003` → `upgrade head`，验证审批表撤销、暂停轮次安全失败、知识/原始消息及归属保留；删除临时行后数据库保持 0004。没有连接部署方数据库。
+- `MYAGENT_TEST_DATABASE_URL=<独立 PG> MYAGENT_TEST_MILVUS_URI=<独立 Milvus> .venv/bin/pytest -q`：**83 项通过，无跳过**。新增 tests/test_approvals.py 21 项，原有 62 项完整回归。
+- 最后对登记工具条件/类型整理执行同环境 `.venv/bin/pytest -q tests/test_approvals.py tests/test_sessions.py tests/test_rag.py tests/test_context_skills.py`：54 项通过；补充 OpenAPI 错误响应声明后执行 `.venv/bin/pytest -q tests/test_auth.py::test_auth_unconfigured_and_openapi`：通过。包括 202 暂停及 resume SSE 的 410 JSON 声明。
+- 默认模型替身验证 JSON/SSE 提案与批准/拒绝、查看权限、未知/无效/批量提案、范围越界、过期、重复/并发决定、伪造中断绑定拒绝、同轮调用/时间预算、取消与锁释放、拒绝后继续回答、暂停与恢复之间引用保留。SSE 不投影提案正文，interrupt/done/error 是互斥终态。暂停响应发送失败后审批保留可查询，真实 HTTP resume 断连取消未完成写入。
+- 真实 PG/Milvus + 新应用生命周期验证 pending 审批在新连接池/saver/图中仍可批准/拒绝，固定 document_id 入库后可检索且复用不重复。审批提交主体为原所有者、越权拒绝；过期持久化；入库 ready 后注入最终公开事务失败，文档保留可查、历史不成功、重复决定不重写。另在审批创建事务中注入 PG 错误，确认快照回滚且不返回 202/interrupt 成功。
+- `git diff --check`、逐文件 Markdown 围栏、行尾空白和本地链接检查通过。仓库文件仍未跟踪，未提交或推送，未修改参考项目。
+
+环境：Python 3.13.3、PostgreSQL 16、Milvus 2.6.11；聊天与 embedding 均为确定性替身，未调用真实模型、未验证 Python 3.12 或真实提案/摘要质量。本次独立 PG/Milvus 容器及匿名卷在验收后清理。
+
+部署前显式迁移至 0004，沿用 AUTH_TOKENS 与知识配置。仍限单进程/单 worker；等待审批重建恢复不代表 running 任务可自动重放，更不代表跨存储恰好一次。Shell、其他写工具、子 Agent、长期记忆、跨进程扩容和检索增强均保持候选。

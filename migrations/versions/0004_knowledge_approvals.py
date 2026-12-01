@@ -43,7 +43,8 @@ def upgrade() -> None:
         decided_by UUID,
         CHECK (expires_at > created_at),
         CHECK ((status = 'pending' AND decided_at IS NULL AND decided_by IS NULL)
-            OR (status IN ('approved','rejected') AND decided_at IS NOT NULL AND decided_by IS NOT NULL)
+            OR (status IN ('approved','rejected')
+                AND decided_at IS NOT NULL AND decided_by IS NOT NULL)
             OR (status = 'expired' AND decided_at IS NOT NULL AND decided_by IS NULL))
     )""")
 

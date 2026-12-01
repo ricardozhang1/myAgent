@@ -1,10 +1,10 @@
 # 项目规格与 HTTP 草案
 
-更新日期：2026-12-01。状态：M1–M5、M6.1 认证与资源归属已实现，包含 Agent 知识工具、引用、运行时技能与上下文压缩。
+更新日期：2026-12-01。状态：M1–M5、M6.1 认证与资源归属、M6.2 知识入库审批已实现，包含 Agent 知识工具、引用、运行时技能与上下文压缩。
 
 ## 已确认需求与规划选择
 
-已确认：使用 LangChain + FastAPI，只提供 HTTP；Agent 问答必须支持 SSE 流式返回，纳入 M2；严格按 Router 路由适配、Controller 纯参数校验、Service 业务逻辑、独立 Agent、Repo 简单存储操作、Model 纯数据结构分层，所有新增逻辑必须遵守；业务数据库为 PostgreSQL，RAG 向量数据库为 Milvus；参考本地 WeKnora 的 Agent 实现和原有 LangChain 教程。用户已要求开始执行计划，M4 已完成；用户随后明确授权 M5 两项及 M6.1 调用者认证、会话归属和知识库访问控制。运维迁移命令不作为产品交互式 CLI。
+已确认：使用 LangChain + FastAPI，只提供 HTTP；Agent 问答必须支持 SSE 流式返回，纳入 M2；严格按 Router 路由适配、Controller 纯参数校验、Service 业务逻辑、独立 Agent、Repo 简单存储操作、Model 纯数据结构分层，所有新增逻辑必须遵守；业务数据库为 PostgreSQL，RAG 向量数据库为 Milvus；参考本地 WeKnora 的 Agent 实现和原有 LangChain 教程。用户已要求开始执行计划，M4 已完成；用户随后明确授权 M5 两项、M6.1 认证/归属，以及 M6.2 Agent 知识入库审批。运维迁移命令不作为产品交互式 CLI。
 
 本地参考：
 
@@ -209,7 +209,7 @@ data: {"session_id":"<session-id>","status":"completed","answer":"你好，有�
 
 业务错误使用 FastAPI `detail` 外层，内部固定 `code`、`message`，有已创建文档时附 `document_id`；请求 schema 定义在 Controller，使用 FastAPI/Pydantic 校验并保留默认 422 结构，不另建顶层错误协议。资源存在性、访问范围和状态等业务校验归 Service；业务错误由 Service 抛出，在 Router 的 HTTP 边界映射，Controller 不执行查询或业务调用，Model 只定义数据结构。
 
-初始执行限制：单轮 120 秒、最多 20 次模型调用（含摘要）、单会话 50 轮、每次工具输出最多 20000 字符。超时、工具/存储失败及预算耗尽不能返回 `completed`；失败的完整 checkpoint 与公开结果不构成一个原子事务。具体异步取消和持久化顺序在 M2/M3 测试。
+初始执行限制：单轮 120 秒、最多 20 次模型调用（含摘要）、单会话 50 轮、每次工具输出最多 20000 字符。M6.2 等待审批时间不计入执行时限，恢复共享剩余时长及模型预算。超时、工具/存储失败及预算耗尽不能返回 `completed`；失败的完整 checkpoint 与公开结果不构成一个原子事务。具体异步取消和持久化顺序在 M2/M3 测试。
 
 ## 工作区、凭据与访问范围
 
@@ -221,7 +221,7 @@ data: {"session_id":"<session-id>","status":"completed","answer":"你好，有�
 
 | 阶段 | 能力 | 实现前提 |
 | --- | --- | --- |
-| M6 | HTTP `interrupt/resume`、写工具与 Shell | 审批身份/重复提交语义、执行隔离和恢复验证 |
+| M6 | 其他写工具与 Shell | 具体业务需求、权限和执行隔离验证；文本知识入库审批已实现 |
 | M6 | 子 Agent、长期记忆、混合检索/重排 | 明确任务或检索质量需求，分别定义权限、存储和验收 |
 | M6 | 多 worker/多实例及互联网部署 | 跨进程并发、配额、入口/TLS 和故障恢复测试 |
 
@@ -255,3 +255,38 @@ data: {"session_id":"<session-id>","status":"completed","answer":"你好，有�
 - 会话范围在创建及每轮执行前按 owner 再校验。注入的 `KnowledgeContext.owner_id` 不可由工具参数提供；知识工具通过显式关键字传给知识 Service，每次 search/read 均同时核对 owner、会话范围及 PG 可见性。即便范围错误地包含其他主体的库，也不能检索。动态 context 不用模型消息或历史身份恢复。
 - SSE 的认证/资源预检失败在开流前返回 HTTP JSON 的 401/404/503，不发 start/done，也不创建运行轮次；开流后知识工具权限失败沿用 SSE error。已认证成功执行的公开事件、引用、checkpoint 提交及取消语义保持不变。
 - WORKSPACE_ROOT 与运行时技能仍为服务端统一的共享只读能力；本阶段隔离会话、知识与 checkpoint 入口，不宣称容器、文件系统、租户配额或跨进程安全隔离。仍为单进程、单 worker。
+
+## M6.2 Agent 知识入库审批（已实现）
+
+### 提案与暂停
+
+`import_knowledge(proposal)` 是本阶段唯一 Agent 写工具。proposal 为 `{knowledge_base_id, title, content, source}`；title 非空且最多 200 字符，content 非空白且最多 100000 字符，source 最多 200 字符、默认空字符串，未知字段拒绝。每轮最多一次写提案，必须独立调用，不能与其他工具批量调用。模型重提或一批多次写入使本轮失败，防止同一轮产生不可审查的多次写入。
+
+官方 `HumanInTheLoopMiddleware(interrupt_mode="per_call")` 在工具执行前暂停，Service 验证提案类型、目标 owner/会话范围，再将已完成的 checkpoint 中断与 PG 审批记录、turn/session awaiting_approval 状态一起对外确认。checkpoint 提交失败或审批事务失败不能返回可审批成功。JSON 返回 202 `ApprovalRequiredResponse`；SSE 以 `interrupt` 终止，payload 包含 session_id、status=awaiting_approval、approval_id、expires_at，不含提案正文、工具参数或内部 interrupt ID。未完成问答不进入公开历史，普通新消息返回 409 `approval_pending`。
+
+### 查看与决定
+
+| 方法 | 路径 | 行为 |
+| --- | --- | --- |
+| GET | `/api/v1/sessions/{session_id}/approval` | 查询最近一项审批 |
+| GET | `/api/v1/sessions/{session_id}/approvals/{approval_id}` | 查询指定审批 |
+| POST | `/api/v1/sessions/{session_id}/approvals/{approval_id}/resume` | 决定并恢复同一轮，返回最终 JSON |
+| POST | `/api/v1/sessions/{session_id}/approvals/{approval_id}/resume/stream` | 决定并使用 SSE 恢复同一轮 |
+
+查看仅限会话所有者，返回 approval_id、session_id、status、expires_at、action、document_id。action 显式包含完整待写参数，供用户审查；不是公开历史或 SSE 进度。status 为 pending/approved/rejected/expired，approved/rejected 仅表示决定已接受，不能单独证明文档 ready 或问答成功。document_id 是服务端预分配的稳定 UUID。
+
+决定 schema 仅接受 `{"decision":"approve"}` 或 `{"decision":"reject"}`，不接受编辑参数、内部 Command 或客户端线程标识。Service 检查归属、15 分钟有效期、会话等待状态及官方 checkpoint 的 interrupt ID、工具调用 ID 和提案参数；不匹配返回 409 `approval_checkpoint_mismatch`。`Command(resume={interrupt_id: decision})` 由 Agent Runtime 内部构造，HTTP 不直接透传原生对象。写工具还校验注入的批准参数及 tool_call_id，并由知识 Service 在实际写入前再次检查 owner 和范围。
+
+重复/矛盾决定统一 409 `approval_consumed`，执行中同会话冲突为 409 `session_busy`；审批不存在或属于其他会话为 404 `approval_not_found`，他人会话为 404 `session_not_found`。过期在查看或决定时落库为 expired，同时将暂停轮次 failed、会话 needs_recovery；决定返回 410 `approval_expired`，不执行工具。原生输入校验保持 422。批准/拒绝恢复后使用原轮次与用户消息，不创建新的 turn，不额外消耗 50 轮额度。
+
+### 执行、失败与恢复
+
+拒绝由官方 middleware 跳过工具、返回带拒绝通知的 ToolMessage，模型继续回答；这类可识别的用户拒绝不当作工具故障。其他工具错误仍失败，不能静默当作成功。
+
+暂停快照保存当前轮 evidence、model_calls 和 remaining_seconds。恢复重新构造可信 owner/知识范围，同时保留本轮证据与调用数；等待审批不占用 120 秒，恢复的 Agent/摘要调用继续共享每轮最多 20 次预算。系统提示词/技能目录仍重新注入。只有完成 checkpoint 和公开结果事务才发送 done。
+
+待决定的暂停在应用重建后保持可恢复，启动仅将 running 轮次标为失败，不重放已经接受的决定。决定在执行工具前持久化并消费；断连、超时、模型错误或存储错误使当前执行失败，后续不能重复批准。审批和知识写入/向量/checkpoint/公开回答不是一个分布式事务：批准后文档可能已经 ready 而问答失败，用户须用固定 document_id 查询状态，不能自动重发。
+
+审批对应唯一 document_id，知识 Service 复用现有入库流程；已有相同内容的 ready 文档直接返回，已有未完成或不同内容记录返回冲突，不重新分块或另建文档。失败索引使用已存在的显式重试 API。其余跨资源自动恢复、客户端决定重放、自动重试和执行恰好一次保证均未引入。
+
+`0004` 增加 knowledge_approvals 表与 awaiting_approval 状态；降级删除审批记录，将暂停轮次安全转换为 failed、会话 needs_recovery，保留知识内容和公开历史。应用启动不自动迁移。本阶段未开放 Shell、文件写入、删除/覆盖知识工具或通用审批流程。
