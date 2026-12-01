@@ -1,0 +1,22 @@
+"""会话请求的纯参数校验。"""
+
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class CreateSessionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    knowledge_base_ids: list[UUID] = Field(default_factory=list, max_length=20)
+
+
+class MessageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=20000)
+
+    @field_validator("message")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("message 不能全为空白")
+        return value

@@ -1,0 +1,48 @@
+[project]
+name = "myagent"
+version = "0.1.0"
+description = "LangChain Agent HTTP service built with FastAPI and explicit layers"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "anyio>=4,<5",
+    "fastapi>=0.135,<1",
+    "langchain>=1.5.2,<2",
+    "langchain-openai>=1,<2",
+    "langchain-text-splitters>=1,<2",
+    "langgraph-checkpoint-postgres>=3,<4",
+    "psycopg[binary,pool]>=3.2,<4",
+    "pydantic-settings>=2.10,<3",
+    "pymilvus>=2.6,<2.7",
+    "pyyaml>=6,<7",
+    "uvicorn>=0.34,<1",
+]
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28,<1",
+    "pytest>=8,<10",
+    "pytest-asyncio>=1,<2",
+    "ruff>=0.11,<1",
+]
+migration = [
+    "alembic>=1.17,<2",
+    "psycopg[binary]>=3.2,<4",
+    "sqlalchemy>=2.0,<3",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+pythonpath = ["."]
+markers = ["integration: requires explicitly configured isolated PostgreSQL and Milvus"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "ASYNC"]
