@@ -26,7 +26,7 @@ class SessionRepo:
 
     async def get(self, connection: AsyncConnection, id: UUID) -> Session | None:
         cursor = await connection.execute(
-            "SELECT id, thread_id, status, knowledge_base_ids, owner_id "
+            "SELECT id, thread_id, status, knowledge_base_ids, owner_id, name "
             "FROM sessions WHERE id = %s",
             (id,),
         )
@@ -101,3 +101,23 @@ class SessionRepo:
                 PublicMessage("assistant", row["answer"], tuple(row["citations"])),
             )
         ]
+
+    async def list_owned(
+        self, connection: AsyncConnection, owner_id: UUID, query: str, limit: int, offset: int
+    ) -> list[Session]:
+        cur = await connection.execute(
+            "SELECT id, thread_id, status, knowledge_base_ids, owner_id, name FROM sessions "
+            "WHERE owner_id=%s AND status <> 'deleted' AND strpos(lower(name),lower(%s)) > 0 "
+            "ORDER BY created_at DESC, id DESC LIMIT %s OFFSET %s",
+            (owner_id, query, limit, offset),
+        )
+        rows = await cur.fetchall()
+        return [
+            Session(**{**row, "knowledge_base_ids": tuple(row["knowledge_base_ids"])})
+            for row in rows
+        ]
+
+    async def rename(self, connection: AsyncConnection, id: UUID, name: str) -> None:
+        await connection.execute(
+            "UPDATE sessions SET name=%s, updated_at=now() WHERE id=%s", (name, id)
+        )

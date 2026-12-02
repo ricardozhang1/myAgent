@@ -2,7 +2,7 @@
 
 基于 FastAPI + LangChain 的 Agent / RAG HTTP 服务。按 Router、Controller、Service、Agent、Repo、Model、View 分层；PostgreSQL 保存业务数据和官方 checkpoint，Milvus 负责向量检索。
 
-**当前阶段：M1–M5、M6.1 认证/归属及 M6.2 知识入库审批已完成。支持持久化会话、Agent/SSE、文本知识入库与检索、可追溯引用，以及运行时技能、上下文压缩和按调用者隔离的会话/知识访问。**
+**当前阶段：M1–M5、M6.1–M6.7、M7 管理接口与 M8 文件上传解析已完成。支持持久化会话、Agent/SSE、文本/PDF/DOCX 知识入库检索和引用，以及认证隔离、审批工具、知识研究子 Agent 与明确长期记忆。**
 
 ## 本地启动
 
@@ -249,3 +249,28 @@ SSE 仅公开委派工具开始/完成；不公开任务参数、子 Agent 文�
 命令通过容器 `/bin/sh -c` 执行，支持管道和重定向。沿用 PythonRunner 的一次性 Docker：禁网、非 root、只读根目录、无宿主挂载或环境透传、128 MiB 内存、1 CPU、32 PID、16 MiB 工作区；最长 30 秒且受本轮剩余时间约束，合并 stdout/stderr 最多 20000 字节。非零退出、超时、超量或取消使本轮失败并清理容器，无宿主执行回退。仅镜像预装命令可用，不在线安装依赖。
 
 容器文件全部丢弃，输入原件不变；持久化结果需下一轮单独申请文件写审批。本阶段不提供宿主项目构建、网络访问、目录挂载、文件删除或二进制导出，不修改部署配置。审批沿用现有 action JSONB，无新增迁移；部署仍需现有 0005，并只运行一个 worker。
+
+## 资源管理（M7）
+
+显式迁移到 `0006` 后，知识库、库内文档、会话均提供 GET 分页列表；支持 PATCH 修改知识库名称、文档 title/source、会话名称，以及 DELETE 删除知识库或会话。列表参数 `limit=20&offset=0&query=`，返回 items、limit、offset、has_more；文档可按 status 筛选。所有接口继续验证所有者。
+
+删除采用逻辑删除，保留 PG 原文、历史、checkpoint 和审批；整库删除同时清理 Milvus collection，失败可重试。会话运行中或待审批不可删除；知识库仍被未删除会话引用时须先删除会话。详细接口、冲突码及保留边界见 [规格](docs/specification.md#m7资源管理接口2026-12-02)。
+
+## PDF、Word 上传（M8）
+
+上传可提取正文的 PDF 或 `.docx`，必填 title，可选 source；未传 source 时使用去目录后的文件名：
+
+```sh
+curl -X POST 'http://127.0.0.1:8000/api/v1/knowledge-bases/<kb-id>/documents/upload' \
+  -H "Authorization: Bearer $MYAGENT_TOKEN" \
+  -F 'title=接入手册' \
+  -F 'file=@/本机路径/manual.pdf'
+```
+
+单文件最多 10 MiB、正文最多 100000 字符，解析和索引共用 120 秒；成功返回 201 与 ready 文档，可继续直接搜索或在会话中引用。PDF 保留页标记，DOCX 提取正文段落与普通表格；原二进制不持久化。扫描件 OCR、加密 PDF、旧 `.doc` 和复杂版式完整提取不在本阶段范围。错误码、页数/展开上限及取消边界见 [M8 规格](docs/specification.md#m8pdfdocx上传与解析2026-12-02)。
+
+## 检索评测（M9.1）
+
+已提供 12 篇固定文档、23 个问题及 HTTP 评测脚本，记录证据 Recall@K、MRR@K、分类结果与客户端搜索耗时。已有虚拟环境中运行 `.venv/bin/python -m scripts.evaluate_retrieval --describe` 可离线检查样例与预计调用量；实际评测使用独立环境的现有知识接口。
+
+参数、指标、清理语义与真实模型调用量见[评测说明](evaluations/retrieval/README.md)。本轮验证使用确定性 embedding，真实语义基线待单独执行；尚未引入混合检索、reranker 或查询改写。

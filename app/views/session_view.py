@@ -81,3 +81,16 @@ def history_view(id: UUID, messages: list[PublicMessage]) -> HistoryResponse:
 
 def event_view(kind: str, data) -> ServerSentEvent:
     return ServerSentEvent(event=kind, data=data)
+
+
+class SessionItem(SessionResponse):
+    name: str
+    status: str
+    knowledge_base_ids: list[UUID]
+
+
+class SessionListResponse(BaseModel):
+    items: list[SessionItem]
+    limit: int
+    offset: int
+    has_more: bool

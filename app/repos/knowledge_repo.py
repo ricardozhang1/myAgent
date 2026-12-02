@@ -9,7 +9,7 @@ from app.models.knowledge import Chunk, Document, KnowledgeBase
 
 KB_FIELDS = (
     "id, name, embedding_identity, embedding_dimension, "
-    "chunking_config, index_config, index_version, owner_id"
+    "chunking_config, index_config, index_version, owner_id, status"
 )
 DOC_FIELDS = (
     "id, knowledge_base_id, title, source, content, status, index_version, "
@@ -20,7 +20,7 @@ DOC_FIELDS = (
 class KnowledgeRepo:
     async def create_base(self, conn: AsyncConnection, kb: KnowledgeBase) -> None:
         await conn.execute(
-            f"INSERT INTO knowledge_bases ({KB_FIELDS}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            f"INSERT INTO knowledge_bases ({KB_FIELDS}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (
                 kb.id,
                 kb.name,
@@ -30,6 +30,7 @@ class KnowledgeRepo:
                 Jsonb(kb.index_config),
                 kb.index_version,
                 kb.owner_id,
+                kb.status,
             ),
         )
 
@@ -129,3 +130,64 @@ class KnowledgeRepo:
             (chunk_id, document_id, kb_id, version, version, version),
         )
         return await cur.fetchall()
+
+    async def list_bases(
+        self, conn: AsyncConnection, owner_id: UUID, query: str, limit: int, offset: int
+    ) -> list[KnowledgeBase]:
+        cur = await conn.execute(
+            f"SELECT {KB_FIELDS} FROM knowledge_bases WHERE owner_id=%s AND status <> 'deleted' "
+            "AND strpos(lower(name),lower(%s)) > 0 ORDER BY created_at DESC,id DESC "
+            "LIMIT %s OFFSET %s",
+            (owner_id, query, limit, offset),
+        )
+        return [KnowledgeBase(**row) for row in await cur.fetchall()]
+
+    async def list_documents(
+        self,
+        conn: AsyncConnection,
+        kb_id: UUID,
+        query: str,
+        status: str | None,
+        limit: int,
+        offset: int,
+    ) -> list[Document]:
+        cur = await conn.execute(
+            f"SELECT {DOC_FIELDS} FROM documents WHERE knowledge_base_id=%s "
+            "AND (%s::text IS NULL OR status=%s) AND (status <> 'deleted' OR %s='deleted') "
+            "AND (strpos(lower(title),lower(%s)) > 0 OR strpos(lower(source),lower(%s)) > 0) "
+            "ORDER BY created_at DESC,id DESC LIMIT %s OFFSET %s",
+            (kb_id, status, status, status, query, query, limit, offset),
+        )
+        return [Document(**row) for row in await cur.fetchall()]
+
+    async def rename_base(self, conn: AsyncConnection, id: UUID, name: str) -> None:
+        await conn.execute(
+            "UPDATE knowledge_bases SET name=%s,updated_at=now() WHERE id=%s", (name, id)
+        )
+
+    async def edit_document(self, conn: AsyncConnection, id: UUID, title: str, source: str) -> None:
+        await conn.execute(
+            "UPDATE documents SET title=%s,source=%s,updated_at=now() WHERE id=%s",
+            (title, source, id),
+        )
+
+    async def base_status(self, conn: AsyncConnection, id: UUID, status: str) -> None:
+        await conn.execute(
+            "UPDATE knowledge_bases SET status=%s,updated_at=now() WHERE id=%s", (status, id)
+        )
+
+    async def referencing_sessions(self, conn: AsyncConnection, id: UUID) -> bool:
+        cur = await conn.execute(
+            "SELECT 1 FROM sessions WHERE %s=ANY(knowledge_base_ids) AND status <> "
+            "'deleted' LIMIT 1",
+            (id,),
+        )
+        return await cur.fetchone() is not None
+
+    async def delete_documents(self, conn: AsyncConnection, id: UUID) -> None:
+        await conn.execute(
+            "UPDATE documents SET "
+            "status='deleted',error_code=NULL,error_message=NULL,updated_at=now() "
+            "WHERE knowledge_base_id=%s",
+            (id,),
+        )

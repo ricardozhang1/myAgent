@@ -9,9 +9,10 @@ from uuid import UUID
 class Session:
     id: UUID
     thread_id: str
-    status: Literal["active", "needs_recovery", "awaiting_approval"]
+    status: Literal["active", "needs_recovery", "awaiting_approval", "deleted"]
     knowledge_base_ids: tuple[UUID, ...] = ()
     owner_id: UUID | None = None
+    name: str = ""
 
 
 @dataclass(frozen=True)

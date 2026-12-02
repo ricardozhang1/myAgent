@@ -1,6 +1,7 @@
 """M4：脚本模型驱动官方图，验证范围、补读、引用与公开事件。"""
 
 import json
+from contextlib import asynccontextmanager
 from uuid import UUID, uuid4
 
 import pytest
@@ -28,6 +29,11 @@ class KnowledgeStub:
         self.chunk = uuid4()
         self.other = uuid4()
         self.calls = []
+
+    @asynccontextmanager
+    async def access(self, ids, *, owner_id):
+        await self.validate_scope(ids, owner_id=owner_id)
+        yield
 
     async def validate_scope(self, ids, *, owner_id):
         if any(id != self.kb for id in ids):

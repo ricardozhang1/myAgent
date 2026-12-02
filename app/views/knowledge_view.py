@@ -4,7 +4,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from app.models.knowledge import Document
+from app.models.knowledge import Document, KnowledgeBase
 
 
 class KnowledgeBaseResponse(BaseModel):
@@ -46,3 +46,26 @@ class SearchResultResponse(BaseModel):
 
 class SearchResponse(BaseModel):
     results: list[SearchResultResponse]
+
+
+class KnowledgeBaseItem(KnowledgeBaseResponse):
+    name: str
+    status: str
+
+
+def base_view(kb: KnowledgeBase) -> KnowledgeBaseItem:
+    return KnowledgeBaseItem(knowledge_base_id=kb.id, name=kb.name, status=kb.status)
+
+
+class KnowledgeBaseListResponse(BaseModel):
+    items: list[KnowledgeBaseItem]
+    limit: int
+    offset: int
+    has_more: bool
+
+
+class DocumentListResponse(BaseModel):
+    items: list[DocumentResponse]
+    limit: int
+    offset: int
+    has_more: bool

@@ -1,6 +1,123 @@
 # myAgent 项目规划
 
-更新日期：2026-12-02。当前阶段：**M1–M5、M6.1 认证/归属、M6.2 知识入库审批、M6.3 隔离文件写工具、M6.4 隔离 Python 、M6.5 知识研究子 Agent 与 M6.6 长期记忆与 M6.7 隔离 Shell 已完成；其余 M6 能力仍为候选**。
+更新日期：2026-12-02。当前阶段：**M1–M5、M6.1 认证/归属、M6.2 知识入库审批、M6.3 隔离文件写工具、M6.4 隔离 Python 、M6.5 知识研究子 Agent 与 M6.6 长期记忆与 M6.7 隔离 Shell 已完成；其余 M6 能力仍为候选**。M7 管理接口与 M8 上传解析已完成。
+
+## 后续推进计划（2026-12-02）
+
+用户确认以下优先级，继续以 FastAPI + LangChain HTTP 服务为目标。M7、M8 已实现；M9.1 已完成评测工具、固定样例与确定性存储流程基线，真实 embedding 质量基线待单独执行。M9 增强与 M10 尚未实现；MCP 按外部工具需求接入，多实例、团队权限、Wiki 和自动记忆提取继续待决策。后续实现遵守现有分层、可信身份、审批与异步执行约定。
+
+| 顺序 | 阶段 | 范围 | 状态 |
+| --- | --- | --- | --- |
+| 1 | M7：管理接口 | 知识库、文档、会话的列表与必要编辑/删除 | 已完成 |
+| 2 | M8：文件上传与解析 | PDF、DOCX，接入现有知识入库链路 | 已完成 |
+| 3 | M9：检索评测与增强 | 先建立评测基线，再分别验证混合检索与 reranker | M9.1 工具已完成，真实质量基线待执行 |
+| 4 | M10：MCP 外部工具 | 有明确外部工具需求后接入 MCP Client | 按需推进，尚未启动 |
+| 5 | 后续候选 | 多实例、团队权限、Wiki、自动记忆提取 | 按实际用途另行决定 |
+
+### M7：知识库、文档与会话管理
+
+- [x] 补齐本人知识库、库内文档与本人会话的分页列表，明确排序、筛选与返回字段。
+- [x] 增加必要的编辑能力：知识库名称、文档元数据、会话名称；本阶段不修改正文，不引入重新索引。
+- [x] 补齐知识库与会话删除，复用现有文档删除；明确关联文档/向量、公开历史、checkpoint、审批记录的处理及保留边界。
+- [x] 明确执行中和待审批资源的编辑/删除冲突规则，保持现有所有者隔离。
+
+验收：通过 HTTP 完成创建、列表、必要编辑和删除；列表不泄露其他所有者资源，越权与不存在统一处理；删除后资源不可再用于问答或检索，存储清理失败可观察，现有 JSON/SSE 与审批行为回归通过。接口契约已补入规格。
+
+### M8：PDF、Word 上传与解析
+
+- [x] 提供 multipart 上传入口，支持 PDF、DOCX，单文件 10 MiB；锁定 pypdf、python-docx、python-multipart。
+- [x] 将解析文本接入现有知识 Service 的分块、embedding、索引和文档状态流程，保留文件来源与 PDF 页标记。
+- [x] 明确空文件、损坏/加密文件、不支持格式及无法提取正文的响应；阻塞解析使用线程池，解析与索引共用期限。
+
+验收：使用固定 PDF、Word 样例完成上传、解析、入库、检索和引用；失败不显示为 ready，上传与查询遵守知识库归属。扫描件 OCR、复杂版式和其他格式按解析结果与实际需求另行评估。
+
+### M9：先评测，再增强检索
+
+- [x] M9.1 工具：固定文档、问题与预期证据样例，覆盖中文、精确关键词、多轮指代和无命中；提供 Recall@K、MRR@K 与客户端搜索耗时报告，完成确定性 embedding 的真实 PG/Milvus 流程基线。
+- [ ] M9.1 真实质量基线：在独立环境使用实际 embedding 执行同一评测，记录模型版本/维度与配置；不得使用流程替身的分数判断语义质量。
+- [ ] M9.2：基于同一组样例实现并对比关键词/向量混合检索，明确融合方式、权限过滤与索引迁移方案。
+- [ ] M9.3：单独接入显式配置的 reranker，对比向量、混合、增加重排后的召回与排序质量、延迟及调用成本。
+
+验收：评测可重复运行，增强效果有同条件对照；各项独立验收，以结果决定启用方式，不静默切换或回退模型。流程测试可用替身，真实检索质量必须使用实际 embedding/reranker 单独记录；查询改写在评测显示必要时再决定。
+
+### M10：按需接入 MCP 外部工具
+
+- [ ] 出现具体外部工具用例后，确定首个 MCP 服务、连接方式、凭据来源与工具允许范围，优先复用官方或已有适配库。
+- [ ] 通过注入的工具适配接入现有 Agent；副作用工具明确审批、超时、取消和错误行为，保持可信身份与 SSE 内容边界。
+
+验收：指定外部工具能完成实际用例，未授权工具不能调用，失败和取消不返回成功；本阶段以 MCP Client 为范围，对外提供 MCP Server 按独立需求决定。
+
+### 按实际用途决定的后续能力
+
+- [ ] 多实例：有扩容需求后设计跨进程并发控制、中断恢复与副作用边界，验证前保持单 worker。
+- [ ] 团队权限：有协作需求后设计账号、工作空间、角色与共享授权，当前继续使用所有者隔离。
+- [ ] Wiki：有知识编纂需求后确定页面、链接、版本及与现有 RAG 的关系。
+- [ ] 自动记忆提取：有明确用途后再确定提取、确认与删除规则，当前继续采用明确保存与审批。
+
+## M9.1 评测工具与流程验收（2026-12-02）
+
+新增固定语料 `evaluations/retrieval/dataset.json`、中文使用/口径说明、`scripts/evaluate_retrieval.py` 与 `tests/test_retrieval_evaluation.py`。12 篇虚构文档、23 个问题、17 条证据；按原文与所属文档判定证据命中，去重后计 Recall。原始多轮追问与人工补全查询分组，补全组不进入主汇总；无答案与空库不参与 Recall/MRR。每次取 max(K)，其他 K 取同一排名前缀；耗时是客户端搜索请求，报告中位数与最近秩 P95。
+
+仅使用已有 HTTP 接口创建/导入/搜索/删除本轮评测库，不改变产品检索、迁移或依赖。失败和清理失败不生成成功报告；沿用逻辑删除与向量清理语义，PG 原文保留，因此使用可丢弃环境。模型与检索标签由执行者声明，不视为服务器配置自动验证。
+
+实际验证：
+
+- `.venv/bin/python -m scripts.evaluate_retrieval --describe`：样例校验通过；默认预热 1 次、计时 3 次，预计 104 次 embedding 请求。
+- `.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`：通过（91 个 Python 文件）。默认专项 `.venv/bin/pytest -q tests/test_retrieval_evaluation.py`：**6 passed、1 skipped**；未配置存储时明确跳过集成用例。
+- 独立 PostgreSQL 16 / Milvus 2.6.11，随机本机端口 53677 / 53682；`DATABASE_URL=postgresql://postgres@127.0.0.1:53677/myagent_acceptance .venv/bin/alembic upgrade head`：0001–0006 通过。专项配置两项独立存储变量后为 **7 passed（6.98 秒）**。
+- 全量 **149 passed、0 skipped、6 warnings（58.83 秒）**；包含已有实时 SSE、审批、认证、上传、Python/Shell 隔离与持久化。IMAGE 为本地已有不可变 ID `sha256:3962c71987ad56a7f7c905f3c79a1ddfd465e0cfec6a6bbae0ceba066bc046ac`，不自动拉取镜像。6 条 warning 为原研究子图 durability 提示。
+
+```sh
+MYAGENT_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:53677/myagent_acceptance \
+MYAGENT_TEST_MILVUS_URI=http://127.0.0.1:53682 \
+MYAGENT_TEST_PYTHON_IMAGE="$IMAGE" MYAGENT_TEST_SHELL_IMAGE="$IMAGE" \
+  .venv/bin/pytest -q --basetemp=/private/tmp/myagent-m91-full-pytest
+```
+
+另以本机临时 Uvicorn 服务、真实 Bearer 认证、同一隔离 PG/Milvus 和固定字符特征 embedding 执行独立 CLI：`python -m scripts.evaluate_retrieval --base-url <本机临时地址> --embedding-label 'char-bigram-hash64-v1; dimension=64; local-http' --evidence-kind deterministic_smoke --warmups 1 --repeats 3 --output data/evaluations/m91-deterministic-http.json`。104 次确定性 embedding 调用完成，69 条计时样本；主表 16 个正例（排除人工补全组），Recall@1/3/5 为 **0.125 / 0.59375 / 0.78125**，MRR@1/3/5 为 **0.125 / 0.34375 / 0.384375**，搜索中位数 **16.58 ms**、P95 **22.25 ms**（max K=5）。3 个库中无答案问题的非空返回率 100%，空库为 0%；两库均完成逻辑删除和向量清理。报告保存于 Git 忽略目录。
+
+新增用例覆盖错文档/无关片段不计命中、重复证据、多证据分母、K 截断/首个相关排名、样例引用校验、负例 null、预热/重复、人工补全分组、导入/搜索/范围/清理失败，以及真实 PG/Milvus 评测后库不可见且 collection 已删除。
+
+最终 `git diff --check`、Markdown 围栏与报告 JSON 校验通过。`uv run --locked --offline --group dev --default-index https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple --cache-dir /private/tmp/myagent-uv-cache python -m scripts.evaluate_retrieval --describe` 通过；首次未传现有索引时 uv 报需更新锁文件，未修改锁文件，使用说明已对齐索引。
+
+Python 3.13.3；本轮仅用 `char-bigram-hash64-v1` 替身验收流程，以上分数不是语义质量基线。未调用真实聊天/embedding 模型、未验证 Python 3.12；真实 embedding 基线待单独执行，M9.2/M9.3 未实现。临时测试容器及匿名卷已清理，原容器保留。保留既有 M7/M8 工作，未提交或推送，未操作业务数据库。
+
+## M8 实现与验收（2026-12-02）
+
+已完成 PDF/DOCX multipart 上传、线程解析与现有文本入库链路复用。新增 UploadDocumentRequest、KnowledgeService.import_upload、独立知识解析模块及 tests/test_uploads.py；Router 映射错误，Controller 校验文件名/参数，Service 验证归属并协调解析/索引，Repo/Model/Agent 不变。source 默认使用去目录后的文件名，PDF 正文保留页标记，DOCX 按顺序提取段落和普通表格。不保存二进制原件，没有新迁移或 Agent 写工具。
+
+实际验证：
+
+- `.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`：通过（89 个 Python 文件）；`git diff --check`、Markdown 围栏检查通过。
+- `uv lock --check --offline --default-index https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple --cache-dir /private/tmp/myagent-uv-cache`：通过。新增锁定 pypdf 7.2.0、python-docx 1.2.0、python-multipart 0.0.34 和传递依赖 lxml 6.2.1，原有包版本与仓库镜像索引保持。
+- 独立 PostgreSQL 16 / Milvus 2.6.11，端口 52481 / 52482；`DATABASE_URL=postgresql://postgres@127.0.0.1:52481/myagent_acceptance .venv/bin/alembic upgrade head`：0001–0006 通过，仅迁移本轮可丢弃数据库。
+- 完整回归 **142 passed、0 skipped、7 warnings（51.36 秒）**，包含新增 20 项上传用例。命令如下，IMAGE 为本机已有 python:3.13-slim 的完整不可变 ID `sha256:3962c71987ad56a7f7c905f3c79a1ddfd465e0cfec6a6bbae0ceba066bc046ac`，未自动拉取镜像：
+
+```sh
+MYAGENT_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:52481/myagent_acceptance \
+MYAGENT_TEST_MILVUS_URI=http://127.0.0.1:52482 \
+MYAGENT_TEST_PYTHON_IMAGE="$IMAGE" MYAGENT_TEST_SHELL_IMAGE="$IMAGE" .venv/bin/pytest -q
+```
+
+上传专项覆盖实际 PDF/DOCX 提取与表格顺序、来源/文件名、Bearer 和所有者拒绝、参数/额外字段、损坏/加密/空白文件、文件/无长度请求体/页数/正文/ZIP 展开超限；解析线程超时/取消后不交接索引、在途阻止整库删除；真实 PG/Milvus 入库、检索、官方 Agent 图引用，以及索引超时的 failed/document_id 和稳定 chunk ID 显式重试。全量同时回归已有实时 SSE、审批、管理、Python/Shell 隔离与存储链路。
+
+7 条 warning 中 6 条为已有研究子图 durability 提示；另有一次 BaseSubprocessTransport 析构时 Event loop is closed 的 PytestUnraisableExceptionWarning。针对真实 Python/Shell 用例开启该 warning 为 error 后复验：**2 passed、无警告（7.11 秒）**；未复现、未改动相邻 Runner 或屏蔽警告，不将本次记录视为该清理警告已根治。
+
+本次 Python 3.13.3，聊天和 embedding 使用确定性替身，未消费真实模型额度，未评估真实语义质量、OCR 或复杂版式，也未验证 Python 3.12。解析在线程中执行，取消不强制终止第三方解析，资源检查不构成硬内存隔离。README、规格、架构和开发入口已同步；测试容器及匿名卷已清理，原业务容器保留。保留原有 M7 改动，未提交、推送或修改部署方数据库。下一步为 M9.1 检索评测基线。
+
+## M7 实现与验收（2026-12-02）
+
+已完成知识库/文档/会话分页字面查询、知识库与会话改名、文档 title/source 编辑、会话和知识库逻辑删除。采用现有各层业务模块；新增 0006、HTTP 管理专项 tests/test_management.py。文档正文不在本阶段编辑；删除保留 PG 原文、历史、审批和官方 checkpoint，整库清理派生 Milvus collection。规格、架构、开发入口和 README 已同步。
+
+实际验证：
+
+- `.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`：通过（87 个 Python 文件）；`git diff --check` 通过。
+- 本轮独立 PostgreSQL 16 / Milvus 2.6.11 上执行 `DATABASE_URL=<独立 PG> .venv/bin/alembic upgrade head`，成功升级至 0006。
+- `MYAGENT_TEST_DATABASE_URL=<独立 PG> MYAGENT_TEST_MILVUS_URI=<独立 Milvus> .venv/bin/pytest -q`：**118 passed、4 skipped**。新增 5 项管理用例；跳过项为未显式提供可信 Docker 执行镜像的专项，保留 6 条原 LangGraph 子图 durability 警告。
+- 管理用例验证参数/认证、分页/字面查询、所有者隔离、名称与元数据更新、JSON/SSE 删除后拒绝、running/pending 冲突、引用会话阻止整库删除、在途导入冲突、清理失败可观察与重试、实际 collection 消失、PG 原文保留，以及真实官方图执行后的历史/checkpoint 在新连接池/saver 中保留但 HTTP 不可见。
+- 同一可丢弃测试库执行 `alembic downgrade 0005` 再 `alembic upgrade head`：通过；未对业务数据库迁移。初次受限沙箱测试因本机监听端口权限失败；获得执行权限后的上述结果才计为通过。
+
+本轮聊天/embedding 使用确定性替身，未调用真实模型，未重复 Python/Shell Docker 执行隔离验收。测试容器及匿名卷验收后清理；保留用户原有规划改动，未提交或推送。部署需显式迁移到 0006；仍只支持单进程单 worker。M8 上传解析为后续阶段，MCP 仍按具体外部工具需求启动。
 
 ## Milvus / Docker 同进程输出污染修复（2026-12-02）
 
@@ -438,7 +555,7 @@ M1–M4 完成后才验收建议的 Agent / RAG 首版；完成某个前置阶�
 - [x] M6.5：知识研究子 Agent，通过 research_knowledge 委派只读检索与资料整理，共享本轮预算。
 - [x] M6.6：明确偏好/事实记忆，经审批写入、本人跨会话读取、HTTP 查询/删除；区分 checkpoint、历史、RAG 及副本保留边界。
 - [ ] 有扩容需求后再设计跨进程并发控制与中断恢复，验证后才支持多 worker/多实例。
-- [ ] 检索质量有明确不足后评估混合检索/BM25、reranker 或 query rewrite；各项独立验收，不静默回退。
+- [ ] 检索增强按 M9 推进：先建立评测基线，再分别验收混合检索与 reranker；query rewrite 继续按评测结果决定，不静默回退。
 
 ## 待决策事项
 

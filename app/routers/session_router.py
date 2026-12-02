@@ -7,13 +7,15 @@ from typing import Annotated
 from uuid import UUID
 
 import anyio
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 
 from app.controllers.session_controller import (
     CreateSessionRequest,
     MessageRequest,
+    RenameSessionRequest,
     ResumeApprovalRequest,
+    SessionListQuery,
 )
 from app.core.dependencies import get_session_service
 from app.routers.authentication import Caller
@@ -23,6 +25,8 @@ from app.views.session_view import (
     ApprovalRequiredResponse,
     ApprovalResponse,
     HistoryResponse,
+    SessionItem,
+    SessionListResponse,
     SessionResponse,
     approval_view,
     event_view,
@@ -63,6 +67,7 @@ def http_error(error: SessionError) -> HTTPException:
         "approval_not_configured": 503,
         "document_busy": 409,
         "knowledge_base_not_found": 404,
+        "knowledge_base_busy": 409,
         "document_not_found": 404,
         "knowledge_not_configured": 503,
         "index_incompatible": 409,
@@ -292,3 +297,49 @@ async def stream_resume_approval(
     async with aclosing(sse_result(turn, service, request)) as stream:
         async for event in stream:
             yield event
+
+
+@router.get("", response_model=SessionListResponse)
+async def list_sessions(
+    params: Annotated[SessionListQuery, Query()], service: Service, caller: Caller
+) -> SessionListResponse:
+    try:
+        rows = await service.list_owned(
+            params.query, params.limit + 1, params.offset, owner_id=caller
+        )
+        return SessionListResponse(
+            items=[
+                SessionItem(
+                    session_id=row.id,
+                    name=row.name,
+                    status=row.status,
+                    knowledge_base_ids=list(row.knowledge_base_ids),
+                )
+                for row in rows[: params.limit]
+            ],
+            limit=params.limit,
+            offset=params.offset,
+            has_more=len(rows) > params.limit,
+        )
+    except SessionError as error:
+        raise http_error(error) from None
+
+
+@router.patch("/{session_id}", status_code=204)
+async def rename_session(
+    session_id: UUID, body: RenameSessionRequest, service: Service, caller: Caller
+) -> Response:
+    try:
+        await service.manage(session_id, owner_id=caller, name=body.name)
+        return Response(status_code=204)
+    except SessionError as error:
+        raise http_error(error) from None
+
+
+@router.delete("/{session_id}", status_code=204)
+async def delete_session(session_id: UUID, service: Service, caller: Caller) -> Response:
+    try:
+        await service.manage(session_id, owner_id=caller)
+        return Response(status_code=204)
+    except SessionError as error:
+        raise http_error(error) from None

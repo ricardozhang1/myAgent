@@ -171,3 +171,21 @@ M3 使用确定性 embedding 驱动真实 PG/Milvus，只证明存储与业务�
 配置已迁移至 0005 的独立 `MYAGENT_TEST_DATABASE_URL` 后，还验证 Shell pending 审批在新连接池、官方 saver、图和 Service 中恢复后的批准/拒绝/过期，以及消费决定后再次重建不可重复执行。PG 用例使用计数执行替身，实际 Docker 隔离由上述显式镜像专项独立验证。可用 `.venv/bin/pytest -q tests/test_memories.py tests/test_shell_execution.py` 同时验收长期记忆与 Shell 持久化。
 
 曾观察到 macOS 中 Milvus gRPC 初始化后启动 Docker 的 fork 诊断混入工具输出。Runner 已将脚本 stderr 的合并移至容器内部，宿主 stderr 留在服务日志；保留 close_fds 默认行为和原输出断言。配置独立 PG/Milvus 及两种可信镜像后，直接用 `.venv/bin/pytest -q` 验证同进程组合。新增 `tests/test_storage_integration.py::test_docker_output_with_active_milvus` 验证活跃 Milvus 客户端下 Python/Shell 的 stdout 与 stderr 均正确返回，执行后 Milvus 仍可查询。宿主仍可能输出 gRPC 诊断，但该文本不作为工具结果交给模型。
+
+## M7 验证与部署入口
+
+`.venv/bin/pytest -q tests/test_management.py` 默认验证分页/编辑参数、认证、会话逻辑删除后 JSON/SSE 拒绝与 pending/running 冲突。配置已迁移至 0006 的独立 MYAGENT_TEST_DATABASE_URL 后，额外验证真实会话执行后的 checkpoint/历史保留与新连接池恢复；同时设置独立 MYAGENT_TEST_MILVUS_URI 后验收知识列表/元数据、双用户隔离、引用与在途冲突、真实 collection 删除、失败可见与显式重试。
+
+部署需显式升级至 0006，不自动迁移。测试不使用业务存储；升降级仅在可丢弃数据库执行。0006 降级删除名称与逻辑删除标记，可能重新暴露已删除资源，不能用于生产恢复。未配置 Docker 执行镜像的原 Python/Shell 专项仍会跳过；M7 不调用真实模型。
+
+## M8 验证与使用入口
+
+`uv sync --locked --all-groups` 安装已锁定的 pypdf、python-docx、python-multipart 及传递依赖 lxml。`.venv/bin/pytest -q tests/test_uploads.py` 默认使用固定生成的 PDF/DOCX，覆盖实际解析、段落/表格顺序、来源、认证/所有者、参数、损坏/加密/空正文、正文/页数/ZIP/文件/无长度请求体超限，以及解析线程取消、超时和删除冲突。无真实模型或存储时，解析后入库交接使用替身。
+
+配置已迁移至 0006 的独立 MYAGENT_TEST_DATABASE_URL 与 MYAGENT_TEST_MILVUS_URI 后，同一命令额外验证真实 PG/Milvus 上传、索引、检索与官方 Agent 图引用，并验证上传索引超时后的 failed/document_id 和稳定 chunk ID 显式重试。M8 没有新迁移，不保存原文件，不引入新模型配置；全量回归沿用显式 Docker 镜像和临时本机端口要求。
+
+## M9.1 验证与评测入口
+
+`.venv/bin/pytest -q tests/test_retrieval_evaluation.py` 默认覆盖证据计分、样例校验、报告分类/预热/重复和 HTTP 失败清理。设置已迁移至 0006 的独立 MYAGENT_TEST_DATABASE_URL 与 MYAGENT_TEST_MILVUS_URI 后，额外用固定字符特征 embedding 验证真实存储入库、搜索、报告与清理；该分数只验证流程。完整报告保存到对应 pytest 临时目录的 `deterministic-storage-smoke.json`。
+
+`.venv/bin/python -m scripts.evaluate_retrieval --describe` 不联网，列出固定样例与预计 embedding 调用量。真实质量评测须显式指向独立评测 HTTP 服务、配置 MYAGENT_TOKEN、声明模型/维度/版本标签和 real_embedding；uv 沿用现有索引的命令及指标口径见[评测说明](../evaluations/retrieval/README.md)。不得把确定性替身分数写成真实质量基线；混合检索、reranker 与查询改写尚未接入。本阶段没有新依赖或迁移。

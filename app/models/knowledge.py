@@ -14,6 +14,7 @@ class KnowledgeBase:
     index_config: dict
     index_version: int = 1
     owner_id: UUID | None = None
+    status: str = "active"
 
 
 @dataclass(frozen=True)

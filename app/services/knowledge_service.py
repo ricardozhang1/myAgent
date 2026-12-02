@@ -19,6 +19,7 @@ from pymilvus import MilvusException
 from app.models.knowledge import Chunk, Document, KnowledgeBase, SearchResult
 from app.repos.knowledge_repo import KnowledgeRepo
 from app.repos.vector_repo import VectorRepo
+from app.services.knowledge_parser import FileParseError, extract_text
 
 logger = logging.getLogger(__name__)
 CHUNKING = {"splitter": "RecursiveCharacterTextSplitter", "chunk_size": 800, "chunk_overlap": 120}
@@ -67,13 +68,22 @@ class KnowledgeService:
         self.timeout = timeout
         self.busy: set[UUID] = set()
         self.creating_index = asyncio.Lock()
+        self.base_users: dict[UUID, int] = {}
+        self.deleting_bases: set[UUID] = set()
 
     @asynccontextmanager
-    async def operation(self, id: UUID | None = None) -> AsyncIterator[asyncio.Timeout]:
+    async def operation(
+        self, id: UUID | None = None, *, expires_at: float | None = None
+    ) -> AsyncIterator[asyncio.Timeout]:
         if self.connections is None:
             raise KnowledgeError("storage_unavailable", "请配置并迁移 PostgreSQL。")
         try:
-            async with asyncio.timeout(self.timeout) as deadline:
+            end = (
+                expires_at
+                if expires_at is not None
+                else asyncio.get_running_loop().time() + self.timeout
+            )
+            async with asyncio.timeout_at(end) as deadline:
                 yield deadline
         except Exception as error:
             raise convert_error(error, id if isinstance(error, TimeoutError) else None) from None
@@ -91,11 +101,17 @@ class KnowledgeService:
         ):
             raise KnowledgeError("index_incompatible", "知识库索引配置不匹配，需要显式重建。")
 
-    async def base(self, kb_id: UUID, *, owner_id: UUID) -> KnowledgeBase:
+    async def base(
+        self, kb_id: UUID, *, owner_id: UUID, include_inactive: bool = False
+    ) -> KnowledgeBase:
         async with self.connections() as conn:
             kb = await self.repo.base(conn, kb_id)
         if kb is None or kb.owner_id is None or kb.owner_id != owner_id:
             raise KnowledgeError("knowledge_base_not_found", "知识库不存在。")
+        if kb.status == "deleted" and not include_inactive:
+            raise KnowledgeError("knowledge_base_not_found", "知识库不存在。")
+        if kb.status != "active" and not include_inactive:
+            raise KnowledgeError("knowledge_base_busy", "知识库正在删除或等待重试清理。")
         return kb
 
     async def create(self, name: str, *, owner_id: UUID) -> UUID:
@@ -162,9 +178,14 @@ class KnowledgeService:
         *,
         owner_id: UUID,
         document_id: UUID | None = None,
+        expires_at: float | None = None,
     ) -> Document:
         id = document_id or uuid4()
-        async with self.operation(id) as deadline, self.exclusive(id):
+        async with (
+            self.operation(id, expires_at=expires_at) as deadline,
+            self.access((kb_id,), owner_id=owner_id),
+            self.exclusive(id),
+        ):
             kb = await self.base(kb_id, owner_id=owner_id)
             self.configured(kb)
             if document_id is not None:
@@ -225,6 +246,34 @@ class KnowledgeService:
             kb_id, title, content, source, owner_id=owner_id, document_id=document_id
         )
 
+    async def import_upload(
+        self,
+        kb_id: UUID,
+        title: str,
+        data: bytes,
+        filename: str,
+        source: str | None,
+        *,
+        owner_id: UUID,
+    ) -> Document:
+        async with self.operation() as deadline, self.access((kb_id,), owner_id=owner_id):
+            self.configured(await self.base(kb_id, owner_id=owner_id))
+            try:
+                content = await asyncio.to_thread(extract_text, data, filename)
+            except FileParseError as error:
+                raise KnowledgeError(error.code, error.message) from None
+            # 将同一期限交给入库阶段，由其记录超时失败和可查询的 document_id。
+            expires_at = deadline.when()
+            deadline.reschedule(None)
+            return await self.import_document(
+                kb_id,
+                title,
+                content,
+                filename if source is None else source,
+                owner_id=owner_id,
+                expires_at=expires_at,
+            )
+
     def validate_vectors(self, vectors: list[list[float]], count: int, dimension: int) -> None:
         if len(vectors) != count or any(
             len(v) != dimension
@@ -251,7 +300,7 @@ class KnowledgeService:
         await self.set_status(doc.id, "ready")
 
     async def retry(self, kb_id: UUID, id: UUID, *, owner_id: UUID) -> Document:
-        async with self.operation(id) as deadline:
+        async with self.operation(id) as deadline, self.access((kb_id,), owner_id=owner_id):
             await self.get(kb_id, id, owner_id=owner_id)
             async with self.exclusive(id):
                 doc = await self.get(kb_id, id, owner_id=owner_id)
@@ -283,7 +332,7 @@ class KnowledgeService:
                     raise
 
     async def delete(self, kb_id: UUID, id: UUID, *, owner_id: UUID) -> None:
-        async with self.operation(id):
+        async with self.operation(id), self.access((kb_id,), owner_id=owner_id):
             await self.get(kb_id, id, owner_id=owner_id)
             async with self.exclusive(id):
                 doc = await self.get(kb_id, id, owner_id=owner_id)
@@ -315,7 +364,7 @@ class KnowledgeService:
         owner_id: UUID,
     ) -> list[SearchResult]:
         self.check_scope(kb_id, scope)
-        async with self.operation():
+        async with self.operation(), self.access((kb_id,), owner_id=owner_id):
             kb = await self.base(kb_id, owner_id=owner_id)
             self.configured(kb)
             vector = await self.embeddings.aembed_query(query)
@@ -360,7 +409,7 @@ class KnowledgeService:
     ) -> list[SearchResult]:
         """读取锚点及前后各一个片段；可见性与直接搜索相同。"""
         self.check_scope(kb_id, scope)
-        async with self.operation():
+        async with self.operation(), self.access((kb_id,), owner_id=owner_id):
             kb = await self.base(kb_id, owner_id=owner_id)
             self.configured(kb)
             async with self.connections() as conn:
@@ -381,3 +430,94 @@ class KnowledgeService:
                     "execution_interrupted",
                     "上次知识操作中断，请显式重试。",
                 )
+
+    @asynccontextmanager
+    async def access(self, ids: tuple[UUID, ...], *, owner_id: UUID) -> AsyncIterator[None]:
+        acquired = []
+        try:
+            for id in dict.fromkeys(ids):
+                await self.base(id, owner_id=owner_id)
+                if id in self.deleting_bases:
+                    raise KnowledgeError("knowledge_base_busy", "知识库正在删除。")
+                self.base_users[id] = self.base_users.get(id, 0) + 1
+                acquired.append(id)
+            yield
+        finally:
+            for id in acquired:
+                self.base_users[id] -= 1
+                if not self.base_users[id]:
+                    del self.base_users[id]
+
+    async def list_bases(
+        self, query: str, limit: int, offset: int, *, owner_id: UUID
+    ) -> list[KnowledgeBase]:
+        async with self.operation():
+            async with self.connections() as conn:
+                return await self.repo.list_bases(conn, owner_id, query, limit, offset)
+
+    async def list_documents(
+        self,
+        kb_id: UUID,
+        query: str,
+        status: str | None,
+        limit: int,
+        offset: int,
+        *,
+        owner_id: UUID,
+    ) -> list[Document]:
+        async with self.operation():
+            await self.base(kb_id, owner_id=owner_id)
+            async with self.connections() as conn:
+                return await self.repo.list_documents(conn, kb_id, query, status, limit, offset)
+
+    async def rename(self, kb_id: UUID, name: str, *, owner_id: UUID) -> KnowledgeBase:
+        async with self.operation(), self.access((kb_id,), owner_id=owner_id):
+            async with self.connections() as conn, conn.transaction():
+                await self.repo.rename_base(conn, kb_id, name)
+            return await self.base(kb_id, owner_id=owner_id)
+
+    async def edit(
+        self, kb_id: UUID, id: UUID, title: str, source: str, *, owner_id: UUID
+    ) -> Document:
+        async with self.operation(), self.access((kb_id,), owner_id=owner_id):
+            await self.get(kb_id, id, owner_id=owner_id)
+            async with self.exclusive(id):
+                doc = await self.get(kb_id, id, owner_id=owner_id)
+                if doc.status not in {"ready", "failed"}:
+                    raise KnowledgeError("document_busy", "当前状态不允许编辑文档。", id)
+                async with self.connections() as conn, conn.transaction():
+                    await self.repo.edit_document(conn, id, title, source)
+                return await self.get(kb_id, id, owner_id=owner_id)
+
+    async def delete_base(self, kb_id: UUID, *, owner_id: UUID) -> None:
+        async with self.operation():
+            kb = await self.base(kb_id, owner_id=owner_id, include_inactive=True)
+            if kb.status == "deleted":
+                return
+            if self.base_users.get(kb_id) or kb_id in self.deleting_bases:
+                raise KnowledgeError("knowledge_base_busy", "知识库有在途操作。")
+            self.deleting_bases.add(kb_id)
+            try:
+                async with self.connections() as conn, conn.transaction():
+                    if await self.repo.referencing_sessions(conn, kb_id):
+                        raise KnowledgeError(
+                            "knowledge_base_in_use", "请先删除引用该知识库的会话。"
+                        )
+                    if self.vectors is None:
+                        raise KnowledgeError("knowledge_not_configured", "请配置 Milvus。")
+                    await self.repo.base_status(conn, kb_id, "deleting")
+                    await self.repo.delete_documents(conn, kb_id)
+                try:
+                    await self.vectors.drop(kb)
+                    async with self.connections() as conn, conn.transaction():
+                        await self.repo.base_status(conn, kb_id, "deleted")
+                except BaseException:
+                    with anyio.move_on_after(5, shield=True):
+                        try:
+                            async with self.connections() as conn, conn.transaction():
+                                await self.repo.base_status(conn, kb_id, "delete_failed")
+                        except (PostgresError, PoolTimeout):
+                            logger.warning("Knowledge base deletion cleanup unavailable")
+                    raise
+            finally:
+                self.deleting_bases.discard(kb_id)

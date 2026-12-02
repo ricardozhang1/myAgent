@@ -1,0 +1,109 @@
+{
+  "version": "parcel-ops-zh-v1",
+  "documents": [
+    {
+      "id": "api-access",
+      "title": "青禾寄递：API 接入",
+      "content": "这是虚构的青禾寄递评测语料，不是实际服务配置。\n\n开发者先在控制台创建应用，完成企业认证后申请访问令牌。生产 API 基地址为 https://api.qinghe.example/v2，测试环境为 https://sandbox.qinghe.example/v2。请求统一使用 UTF-8 JSON，时间字段使用带时区的 ISO 8601 字符串。首次接入应先在测试环境创建一张运单，再验证回调签名，最后切换生产环境。\n\n创建运单成功返回 shipment_id；同一客户订单号重复提交返回原运单，不重复扣费。查询运单使用 GET /shipments/{shipment_id}，取消未揽收运单使用 DELETE 同一路径。业务订单号不是访问凭据。企业认证问题由接入支持处理；这里不提供员工个人联系方式。"
+    },
+    {
+      "id": "api-security",
+      "title": "青禾寄递：鉴权与回调安全",
+      "content": "所有业务 API 都需要访问令牌。访问令牌放在 Authorization: Bearer 请求头，不能放进 URL。无效令牌返回 401，调用其他企业的资源统一返回 404。令牌轮换时新旧令牌可以并存十分钟；撤销只阻止后续请求，不中断已经受理的运单。\n\n回调使用 X-QH-Signature 头携带 HMAC-SHA256 签名。签名原文由时间戳、换行符和原始请求体字节连接而成；应在解析 JSON 前校验签名。回调时间戳与当前时间相差超过五分钟时拒绝处理。不要把回调密钥与 API 令牌混用。回调可能重复到达，按 event_id 去重，而不是按接收时间去重。"
+    },
+    {
+      "id": "rate-limit",
+      "title": "青禾寄递：限流和重试",
+      "content": "每个应用每分钟最多发出 120 次 API 请求。超额请求返回 429，Retry-After 头给出建议等待的秒数。客户端应等待后再尝试，不要同时启动多路即时重试。查询类请求可以重试；创建运单必须复用原客户订单号，避免出现重复业务。\n\n突发并发最多为八个请求，超过并发上限也可能返回 429。持续请求超过每分钟配额与突发并发是两个独立限制。502 和 503 表示服务暂时不可用；401 应检查令牌，不能用重试修复。SDK 的默认重试次数为零，应用须自行按业务规则决定是否再次请求。"
+    },
+    {
+      "id": "refund",
+      "title": "青禾寄递：运费退款",
+      "content": "未揽收运单取消后，预付运费原路退回。运费退款在取消成功后的三个工作日内到账。退款进度可在账单中心按 shipment_id 查询，节假日不计入工作日。已揽收运单不能通过取消接口申请退款，需要提交售后工单审核。\n\n退款结果通过 refund.completed 事件通知，失败时产生 refund.failed 事件。退款事件与退货商品货款无关。退款完成后已开票账单需要先申请红字发票，再重新开票。客服可查询退款单状态，但不能承诺银行通道的实时到账。"
+    },
+    {
+      "id": "invoice",
+      "title": "青禾寄递：电子发票",
+      "content": "企业在账单中心按已结算账单申请增值税电子普通发票。申请前应核对企业名称和纳税人识别号。电子发票申请后两个工作日内开具。开具完成会发送 invoice.issued 事件，下载地址保留三十天，超过期限可重新申请下载链接。\n\n发票抬头填写错误需作废后重新开具，原始账单不能直接改为另一个企业。退款对应发票通过红字流程冲销，不以删除运单代替。账单查询支持按自然月筛选，结算周期与下载链接的有效期没有关系。"
+    },
+    {
+      "id": "shipping",
+      "title": "青禾寄递：揽收和运输时效",
+      "content": "标准件在寄件人预约的两小时窗口内上门揽收。同城标准件通常次日送达，跨省标准件通常三至五天送达；偏远地区与天气影响需以轨迹通知为准。加急件仅支持已开通城市，不能把标准件运单改成加急件。\n\n运单状态依次为待揽收、已揽收、运输中、派送中和已签收。收件地址在揽收前可由寄件人修改一次；运输中改址须提交人工工单。物流轨迹每十五分钟同步一次，刷新页面不会触发车辆实时定位。本手册不提供司机个人电话和实时车辆经纬度。"
+    },
+    {
+      "id": "lost-claim",
+      "title": "青禾寄递：遗失与保价理赔",
+      "content": "确认包裹遗失后，寄件人可以在三十个自然日内提交理赔。理赔须上传寄件凭证、货物价值证明和收款账户资料。未保价包裹按实际损失赔付，最高不超过已付运费的五倍。已保价包裹的赔付上限为声明保价金额，仍需核验实际损失。\n\n完整材料受理后五个工作日内给出审核结果。补交资料期间暂停审核计时。理赔不是运费退款，不能使用取消运单来代替理赔申请。破损件应在签收时拍照取证，外包装完整不自动证明内部物品未受损。"
+    },
+    {
+      "id": "return",
+      "title": "青禾寄递：商家退货规则",
+      "content": "此条款描述虚构商家青禾小铺的退货政策。普通商品签收后七个自然日内可申请无理由退货，定制商品不适用无理由退货。商品需保持完好，食品拆封后不接受无理由退货。质量问题通过独立售后通道处理，不受无理由退货的商品类型限制。\n\n退货申请审核通过后，系统生成退货码，消费者预约取件。退货码有效期为四十八小时，到期需重新申请。退货仓验收入库后两个工作日内发起商品货款退款。商品货款退款与寄件运费退款是不同流程，不能共用退款期限。"
+    },
+    {
+      "id": "warehouse",
+      "title": "青禾寄递：退货仓收货",
+      "content": "青禾退货仓每周一至周六的 09:00–18:00 收货，周日不收货。法定节假日安排以仓库公告为准。未经审核的退件不能直接寄往仓库；应先取得有效退货码，并把退货码写在包裹外部。\n\n仓库按退货码核验商品、数量和外观，缺少附件时标记待补充资料。正常件验收入库后通过 return.received 事件通知商家。仓库不处理企业 API 接入，不在签收现场审批运费理赔。自行上门送达也必须遵守收货时间和退货审核要求。"
+    },
+    {
+      "id": "member",
+      "title": "青禾寄递：会员与积分",
+      "content": "个人会员的基础等级为青苗，年度有效寄件满二十单升级为青竹。青竹会员享标准件运费九五折，不与企业协议价叠加。已取消和退款的运单不计入有效寄件数量。\n\n每支付一元运费积一分，积分在获得后的次年十二月三十一日到期。积分可兑换寄件券，不能直接提现。兑换券自兑换起三十天内有效，仅适用于个人标准件。会员积分与企业 API 配额互不影响，升级会员不会提高接口限流。"
+    },
+    {
+      "id": "temperature",
+      "title": "青禾寄递：冷链与禁运品",
+      "content": "冷藏件使用 2–8℃ 温区，冷冻件使用不高于 -18℃ 的温区。寄件人需要在预约时选择温区，并使用适配的保温包装。运输温度异常会生成 coldchain.alert 事件，收件人可以要求查看本单温控记录。\n\n危险化学品、活体动物和未申报电池不能通过普通冷链渠道寄送。干冰包装需额外申报，平台受理不等于航空承运许可。生鲜商品不能套用普通商品的无理由退货期限，质量问题应提供到货照片和温控异常记录。"
+    },
+    {
+      "id": "sdk-errors",
+      "title": "青禾寄递：SDK 排错手册",
+      "content": "Python SDK 的包名为 qinghe-parcel-client，客户端通过显式传入 base_url 和 token 构建，导入模块不会联网。异步应用应调用 AsyncParcelClient，不要在事件循环中使用同步 Client。连接超时与读取超时分别配置，默认都为十秒。\n\n错误 QH-409-DUPLICATE 表示客户订单号冲突，应查询原运单。错误 QH-422-ADDRESS 表示地址缺少区县信息，需要补全地址后提交。错误 QH-401-TOKEN 表示访问令牌无效，应轮换令牌或检查所选环境。不要把错误码里的数字当作全部业务含义，完整代码才是稳定识别依据。\n\n日志关联使用 X-QH-Request-ID。提交排错工单时提供请求时间、完整错误代码和请求关联 ID，不应附上访问令牌、签名密钥或全部收件人信息。开发环境的错误也不能通过复制生产凭据来排查。SDK 对网络错误保持原异常语义，不会把失败转成空运单。"
+    }
+  ],
+  "evidence": {
+    "production-url": {"document": "api-access", "text": "生产 API 基地址为 https://api.qinghe.example/v2"},
+    "auth-header": {"document": "api-security", "text": "访问令牌放在 Authorization: Bearer 请求头，不能放进 URL。"},
+    "callback-signature": {"document": "api-security", "text": "回调使用 X-QH-Signature 头携带 HMAC-SHA256 签名。"},
+    "rate-quota": {"document": "rate-limit", "text": "每个应用每分钟最多发出 120 次 API 请求。"},
+    "retry-after": {"document": "rate-limit", "text": "超额请求返回 429，Retry-After 头给出建议等待的秒数。"},
+    "refund-deadline": {"document": "refund", "text": "运费退款在取消成功后的三个工作日内到账。"},
+    "invoice-time": {"document": "invoice", "text": "电子发票申请后两个工作日内开具。"},
+    "invoice-link": {"document": "invoice", "text": "下载地址保留三十天"},
+    "shipping-time": {"document": "shipping", "text": "跨省标准件通常三至五天送达"},
+    "claim-cap": {"document": "lost-claim", "text": "未保价包裹按实际损失赔付，最高不超过已付运费的五倍。"},
+    "return-eligibility": {"document": "return", "text": "普通商品签收后七个自然日内可申请无理由退货，定制商品不适用无理由退货。"},
+    "return-code": {"document": "return", "text": "退货码有效期为四十八小时，到期需重新申请。"},
+    "warehouse-hours": {"document": "warehouse", "text": "青禾退货仓每周一至周六的 09:00–18:00 收货，周日不收货。"},
+    "member-discount": {"document": "member", "text": "青竹会员享标准件运费九五折，不与企业协议价叠加。"},
+    "temperature-range": {"document": "temperature", "text": "冷藏件使用 2–8℃ 温区，冷冻件使用不高于 -18℃ 的温区。"},
+    "address-error": {"document": "sdk-errors", "text": "错误 QH-422-ADDRESS 表示地址缺少区县信息，需要补全地址后提交。"},
+    "request-id": {"document": "sdk-errors", "text": "日志关联使用 X-QH-Request-ID。"}
+  },
+  "cases": [
+    {"id": "zh-refund", "category": "chinese", "query": "取消还没有揽收的包裹后，寄件运费多久退回来？", "expected": ["refund-deadline"]},
+    {"id": "zh-invoice", "category": "chinese", "query": "企业申请电子发票，需要等几天才能开好？", "expected": ["invoice-time"]},
+    {"id": "zh-shipping", "category": "chinese", "query": "往其他省寄普通包裹，大约要运输几天？", "expected": ["shipping-time"]},
+    {"id": "zh-claim", "category": "chinese", "query": "没有买保价，快递弄丢了最多赔多少？", "expected": ["claim-cap"]},
+    {"id": "zh-member", "category": "chinese", "query": "青竹等级的会员寄标准快递可以打什么折？", "expected": ["member-discount"]},
+    {"id": "zh-cold", "category": "chinese", "query": "冷藏和冷冻包裹分别需要控制在什么温度？", "expected": ["temperature-range"]},
+    {"id": "exact-address", "category": "exact_keyword", "query": "QH-422-ADDRESS 怎么解决？", "expected": ["address-error"]},
+    {"id": "exact-retry", "category": "exact_keyword", "query": "429 的 Retry-After 头是什么意思？", "expected": ["retry-after"]},
+    {"id": "exact-signature", "category": "exact_keyword", "query": "X-QH-Signature 使用什么签名算法？", "expected": ["callback-signature"]},
+    {"id": "exact-request-id", "category": "exact_keyword", "query": "X-QH-Request-ID 用于什么？", "expected": ["request-id"]},
+    {"id": "exact-quota", "category": "exact_keyword", "query": "API 每分钟 120 次配额是按什么统计的？", "expected": ["rate-quota"]},
+    {"id": "multi-access", "category": "multi_evidence", "query": "生产接口的基地址是什么，访问令牌应该放在哪个请求头？", "expected": ["production-url", "auth-header"]},
+    {"id": "multi-return", "category": "multi_evidence", "query": "普通商品签收后多久能申请无理由退货，退货仓什么时候收货？", "expected": ["return-eligibility", "warehouse-hours"]},
+    {"id": "followup-invoice-raw", "category": "followup_raw", "history": ["用户：发票开好后怎么拿到？", "助手：通过电子发票的下载链接获取。"], "query": "它保留多久？", "expected": ["invoice-link"]},
+    {"id": "followup-invoice-resolved", "category": "followup_resolved", "history": ["用户：发票开好后怎么拿到？", "助手：通过电子发票的下载链接获取。"], "query": "电子发票开具后的下载链接保留多久？", "expected": ["invoice-link"]},
+    {"id": "followup-return-raw", "category": "followup_raw", "history": ["用户：退货审核通过后会得到什么？", "助手：系统会生成退货码，用来预约取件。"], "query": "这个码多久失效？", "expected": ["return-code"]},
+    {"id": "followup-return-resolved", "category": "followup_resolved", "history": ["用户：退货审核通过后会得到什么？", "助手：系统会生成退货码，用来预约取件。"], "query": "退货审核通过后生成的退货码，有效期有多长？", "expected": ["return-code"]},
+    {"id": "followup-warehouse-raw", "category": "followup_raw", "history": ["用户：退货审核通过了，可以自己送到退货仓吗？", "助手：可以，仍需携带有效退货码并遵守收货时间。"], "query": "那里星期天有人收吗？", "expected": ["warehouse-hours"]},
+    {"id": "followup-warehouse-resolved", "category": "followup_resolved", "history": ["用户：退货审核通过了，可以自己送到退货仓吗？", "助手：可以，仍需携带有效退货码并遵守收货时间。"], "query": "青禾退货仓星期天是否收货？", "expected": ["warehouse-hours"]},
+    {"id": "absent-international", "category": "unanswerable", "query": "寄往冰岛的国际件清关税率是多少？"},
+    {"id": "absent-disaster", "category": "unanswerable", "query": "明天火星基地的尘暴预警等级是什么？"},
+    {"id": "absent-finance", "category": "unanswerable", "query": "青禾寄递去年净利润的精确金额是多少？"},
+    {"id": "empty-base", "category": "empty_scope", "query": "企业申请电子发票需要多久？"}
+  ]
+}

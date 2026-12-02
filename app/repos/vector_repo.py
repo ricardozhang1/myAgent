@@ -82,3 +82,10 @@ class VectorRepo:
         )
         if remaining:
             raise MilvusException(message="向量删除尚未可见")
+
+    async def drop(self, kb: KnowledgeBase) -> None:
+        name = kb.index_config["collection"]
+        if await self.client.has_collection(collection_name=name):
+            await self.client.drop_collection(collection_name=name)
+        if await self.client.has_collection(collection_name=name):
+            raise MilvusException(message="知识库向量清理未完成")

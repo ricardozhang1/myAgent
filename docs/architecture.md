@@ -273,3 +273,25 @@ MemoryController 只定义请求和查询参数；MemoryRouter 认证并调用 M
 PythonRunner 在容器固定引导程序内使用 `os.dup2(1, 2)` 合并脚本 stdout/stderr，宿主 Docker CLI 的 stderr 继承服务日志通道。避免宿主 gRPC fork 诊断混入工具数据；不匹配或过滤诊断字符串，不调整全局 gRPC 日志级别，不放宽文件描述符继承限制。ShellRunner exec 后沿用该容器内描述符绑定，输出上限和取消清理保持原规则。
 
 ShellExecution 为纯提案数据；run_shell 工具核对可信审批后调用注入的 ShellService。Service 校验本人文件名、归属和审批后摘要，FileService 提供原文；ShellRunner 复用 PythonRunner 的输入副本、容器资源约束、输出限制与取消清理，在容器 Python 引导后以 os.execv 替换为 /bin/sh。宿主始终使用异步 create_subprocess_exec 调用 Docker，用户命令不进入宿主 Shell 或 Docker 参数。独立 SHELL_SANDBOX_IMAGE 配置避免启用 Python 时隐式开放 Shell；镜像需提供 Python3 和 /bin/sh。SessionService 复用原 checkpoint/HITL 快照绑定、一次消费和本轮预算，不增加审批框架或迁移。
+
+## M7：管理与逻辑删除（2026-12-02）
+
+管理接口沿用知识/会话各层对应模块。Controller 定义分页与元数据 schema；Router 接入认证和 HTTP 状态；Service 判断所有者、删除状态、引用和执行冲突；Repo 提供排序分页、简单关联查询与状态写入；View 只表达公开字段。列表在 SQL 中按 owner 过滤，不将全文、thread_id 或模型/索引配置投影到列表。
+
+`0006` 增加 sessions.name 与 deleted 状态、knowledge_bases.status 及所有者/创建时间分页索引。采用逻辑删除保留 checkpoint、审批、公开记录及知识原文，避免跨官方 checkpoint 和业务表做不可兑现的原子擦除。整库删除先提交可见性撤回，再清理 Milvus collection，失败可观察并显式重试。文档元数据修改不变更 chunks 或向量，检索继续从 PG 回填。
+
+SessionService 复用原执行互斥集管理编辑/删除；KnowledgeService 通过公共 access 上下文记录在途知识操作，SessionService 创建引用会话时持有该上下文直到提交。整库删除拒绝在途访问及未删除会话引用；Agent、Router 不接触这些内部状态。互斥仍为进程内，单 worker 限制不变。
+
+## M8：上传文本接入现有知识链路（2026-12-02）
+
+UploadDocumentRequest 在 Controller 定义 multipart 参数和文件名校验，KnowledgeRouter 使用 FastAPI Form/UploadFile 异步读取有界文件，映射错误并调用 Service；来源标签不进入服务器文件路径。原 BoundedKnowledgeRoute 仅对 upload 路径提升总请求体上限到 11 MiB，其他知识路径继续 1 MiB。
+
+KnowledgeService.import_upload 先检查可信 owner/知识范围并持有 access，再在线程中调用 services/knowledge_parser.py 的纯解析函数。解析模块仅适配 pypdf 和 python-docx，不操作业务存储；失败转换为明确的 FileParseError，Service 再转换为 KnowledgeError。解析成功调用现有 import_document，使用同一绝对期限，保留入库超时的 document_id 和 failed 状态，不另建索引流程或后台队列。Model、Repo、数据库结构与 Agent 工具无需变更；已有 0006 仍为 head。
+
+固定文件/展开大小、PDF 页数和正文上限保护当前资源边界。同步解析采用 asyncio.to_thread，线程仅返回文本，不持有数据库、HTTP 上传句柄或索引写权限；取消后不消费迟到结果。该方案不提供第三方解析的硬 CPU/内存隔离。保留原始文件需另行确定存储与删除契约，本阶段 PG content 保存的是提取正文。
+
+依赖与 API 参考：[FastAPI 文件表单](https://fastapi.tiangolo.com/tutorial/request-files/)、[pypdf 文本提取及内容流资源说明](https://pypdf.readthedocs.io/en/stable/user/extract-text.html)、[python-docx 文档顺序迭代](https://python-docx.readthedocs.io/en/latest/api/document.html)。未加入 OCR、格式转换服务或 LangChain Loader 封装；现有知识 Service 接收提取文本即可复用完整业务链路。
+
+## M9.1：开发评测与产品检索分离（2026-12-02）
+
+固定语料放在 `evaluations/retrieval/`，HTTP 评测入口放在 `scripts/evaluate_retrieval.py`，使用已有 HTTPX 和 Pydantic，不增加依赖。它作为开发客户端使用公开知识接口，不导入 Repo、Service 或装配入口，不提供第二套检索实现。产品各层、索引与迁移保持现状；后续增强须用相同样例单独比较。测试中的确定性 embedding 仅作流程替身，真实语义模型报告单独标记。

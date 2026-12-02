@@ -4,7 +4,7 @@ import asyncio
 import logging
 import re
 from collections.abc import AsyncIterator, Callable
-from contextlib import AbstractAsyncContextManager, aclosing, asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, aclosing, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
@@ -114,14 +114,19 @@ class SessionService:
     async def create(self, knowledge_base_ids: tuple[UUID, ...] = (), *, owner_id: UUID) -> UUID:
         self.require_storage()
         knowledge_base_ids = tuple(dict.fromkeys(knowledge_base_ids))
-        await self.knowledge_context(knowledge_base_ids, owner_id=owner_id)
         id = uuid4()
         try:
-            async with self.connections() as connection, connection.transaction():
-                await self.repo.create(
-                    connection, id, str(uuid4()), knowledge_base_ids, owner_id=owner_id
-                )
-        except (PostgresError, PoolTimeout) as error:
+            async with AsyncExitStack() as stack:
+                if knowledge_base_ids and self.knowledge is not None:
+                    await stack.enter_async_context(
+                        self.knowledge.access(knowledge_base_ids, owner_id=owner_id)
+                    )
+                await self.knowledge_context(knowledge_base_ids, owner_id=owner_id)
+                async with self.connections() as connection, connection.transaction():
+                    await self.repo.create(
+                        connection, id, str(uuid4()), knowledge_base_ids, owner_id=owner_id
+                    )
+        except (PostgresError, PoolTimeout, KnowledgeError) as error:
             raise execution_error(error) from None
         return id
 
@@ -147,7 +152,12 @@ class SessionService:
         try:
             async with self.connections() as connection:
                 session = await self.repo.get(connection, id)
-                if session is None or session.owner_id is None or session.owner_id != owner_id:
+                if (
+                    session is None
+                    or session.status == "deleted"
+                    or session.owner_id is None
+                    or session.owner_id != owner_id
+                ):
                     raise SessionError("session_not_found", "会话不存在。")
                 return await self.repo.history(connection, id)
         except (PostgresError, PoolTimeout) as error:
@@ -170,7 +180,12 @@ class SessionService:
         try:
             async with self.connections() as connection, connection.transaction():
                 session = await self.repo.get(connection, id)
-                if session is None or session.owner_id is None or session.owner_id != owner_id:
+                if (
+                    session is None
+                    or session.status == "deleted"
+                    or session.owner_id is None
+                    or session.owner_id != owner_id
+                ):
                     raise SessionError("session_not_found", "会话不存在。")
                 approval = await self.approvals.get(connection, id, approval_id)
                 if approval is None:
@@ -271,12 +286,20 @@ class SessionService:
             try:
                 async with self.connections() as connection, connection.transaction():
                     session = await self.repo.get(connection, id)
-                    if session is None or session.owner_id is None or session.owner_id != owner_id:
+                    if (
+                        session is None
+                        or session.status == "deleted"
+                        or session.owner_id is None
+                        or session.owner_id != owner_id
+                    ):
                         raise SessionError("session_not_found", "会话不存在。")
                     if id in self.busy:
                         raise SessionError("session_busy", "会话正在执行。")
                     self.busy.add(id)
                     acquired = True
+                    session = await self.repo.get(connection, id)
+                    if session.status == "deleted":
+                        raise SessionError("session_not_found", "会话不存在。")
                     if session.status == "needs_recovery" and resume is None:
                         raise SessionError("session_needs_recovery", "会话需要恢复，请创建新会话。")
                     if self.agent is None:
@@ -492,3 +515,48 @@ class SessionService:
             )
             turn.error_code = converted.code
             raise converted from None
+
+    async def list_owned(
+        self, query: str, limit: int, offset: int, *, owner_id: UUID
+    ) -> list[Session]:
+        self.require_storage()
+        try:
+            async with self.connections() as conn:
+                return await self.repo.list_owned(conn, owner_id, query, limit, offset)
+        except (PostgresError, PoolTimeout) as error:
+            raise execution_error(error) from None
+
+    async def manage(self, id: UUID, *, owner_id: UUID, name: str | None = None) -> None:
+        self.require_storage()
+        acquired = False
+        try:
+            async with self.connections() as conn, conn.transaction():
+                session = await self.repo.get(conn, id)
+                if session is None or session.owner_id != owner_id:
+                    raise SessionError("session_not_found", "会话不存在。")
+                if session.status == "deleted":
+                    if name is None:
+                        return
+                    raise SessionError("session_not_found", "会话不存在。")
+                if id in self.busy:
+                    raise SessionError("session_busy", "会话正在执行。")
+                self.busy.add(id)
+                acquired = True
+                session = await self.repo.get(conn, id)
+                if session.status == "deleted":
+                    if name is None:
+                        return
+                    raise SessionError("session_not_found", "会话不存在。")
+                if session.status == "awaiting_approval":
+                    raise SessionError("approval_pending", "请先处理本轮审批。")
+                if (await self.repo.stats(conn, id))["running"]:
+                    raise SessionError("session_busy", "会话有未完成执行。")
+                if name is None:
+                    await self.repo.touch(conn, id, "deleted")
+                else:
+                    await self.repo.rename(conn, id, name)
+        except (PostgresError, PoolTimeout) as error:
+            raise execution_error(error) from None
+        finally:
+            if acquired:
+                self.busy.discard(id)

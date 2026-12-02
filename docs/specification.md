@@ -174,7 +174,7 @@ data: {"session_id":"<session-id>","status":"completed","answer":"你好，有�
 
 创建知识库接收 `{"name": "接入文档"}`；embedding 配置由服务端选定并记录，客户端不指定任意 embedding 地址或 collection。导入接收 `{"title": "接入说明", "content": "文档正文", "source": "接入文档"}`；`source` 是来源标签，不触发 URL 抓取或文件读取。
 
-初始边界：单文档 `content` 最多 100000 字符，请求体最多 1 MiB，title/name/source 各最多 200 字符；分块使用 `RecursiveCharacterTextSplitter`，按字符计长，块长 800、重叠 120，使用默认分隔符并保留于块首、去除块首尾空白；配置保存到知识库。知识接口读取请求体时累计字节数，包含无 Content-Length 的分块请求。初版不支持文件上传解析、PDF/OCR、网页抓取和原文在线编辑，不能传服务器任意路径。
+文本接口边界：单文档 `content` 最多 100000 字符，请求体最多 1 MiB，title/name/source 各最多 200 字符；分块使用 `RecursiveCharacterTextSplitter`，按字符计长，块长 800、重叠 120，使用默认分隔符并保留于块首、去除块首尾空白；配置保存到知识库。知识接口读取请求体时累计字节数，包含无 Content-Length 的分块请求。PDF/DOCX 文件入口见 M8；OCR、网页抓取和原文在线编辑尚未接入，不能传服务器任意路径。
 
 导入/重试在当前请求中等待完成，初始总时限 120 秒。PG 先保存原文/chunk 并标记 `indexing`，向量写入且可检索后才标记 `ready`。失败为 `failed`，业务错误的 `detail` 附 `document_id`，便于后续查询和重试；超时或崩溃留下的向量不视为可用知识。启动时将遗留 `indexing` 标记失败。
 
@@ -343,3 +343,61 @@ recall_memories(query) 只读本人最近十条匹配记忆，使用注入的同
 命令通过容器 `/bin/sh -c` 执行，支持管道和重定向。沿用 PythonRunner 的一次性 Docker：禁网、非 root、只读根目录、无宿主挂载或环境透传、128 MiB 内存、1 CPU、32 PID、16 MiB 工作区；最长 30 秒且受本轮剩余时间约束，合并 stdout/stderr 最多 20000 字节。非零退出、超时、超量或取消使本轮失败并清理容器，无宿主执行回退。仅镜像预装命令可用，不在线安装依赖。
 
 容器文件全部丢弃，输入原件不变；持久化结果需下一轮单独申请文件写审批。本阶段不提供宿主项目构建、网络访问、目录挂载、文件删除或二进制导出，不修改部署配置。审批沿用现有 action JSONB，无新增迁移；部署仍需现有 0005，并只运行一个 worker。
+
+## M7：资源管理接口（2026-12-02）
+
+所有接口继续使用可信 Bearer 身份；只列出本人的资源，越权与不存在统一 404，不接受 owner、thread_id 或索引配置。部署需显式升级业务迁移至 `0006`。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `GET /api/v1/knowledge-bases` | 本人知识库列表；每项 knowledge_base_id、name、status |
+| `PATCH /api/v1/knowledge-bases/{kb_id}` | 请求 `{name}`，返回更新后的列表项 |
+| `DELETE /api/v1/knowledge-bases/{kb_id}` | 逻辑删除库和文档，清理该库 Milvus collection；成功 204 |
+| `GET /api/v1/knowledge-bases/{kb_id}/documents` | 库内文档列表，字段与已有 DocumentResponse 一致，不返回正文 |
+| `PATCH /api/v1/knowledge-bases/{kb_id}/documents/{document_id}` | 请求 `{title,source}`，两字段必填，返回更新后的文档元数据；不允许修改正文 |
+| `GET /api/v1/sessions` | 本人会话列表；每项 session_id、name、status、knowledge_base_ids |
+| `PATCH /api/v1/sessions/{session_id}` | 请求 `{name}`，成功 204；已有及新建会话默认空名称 |
+| `DELETE /api/v1/sessions/{session_id}` | 逻辑删除会话，成功 204 |
+
+三种列表均使用 `limit`（默认 20，1–100）、`offset`（默认 0，非负）、`query`（最多 200 字符），返回 `{items,limit,offset,has_more}`。按创建时间降序、UUID 降序稳定排序；编辑不改变排序。query 为不区分大小写的字面子串，知识库匹配 name、会话匹配 name、文档匹配 title 或 source，`%`/`_` 不作为通配符。未知查询参数拒绝为 422；offset 分页期间新增/删除资源可能使页位置变化，不提供快照分页或总数。
+
+文档可额外按 status 精确筛选（indexing、ready、failed、deleting、delete_failed、deleted），默认排除 deleted。知识库列表保留 deleting/delete_failed 用于运维观察与重试，排除 deleted；会话列表排除 deleted。名称/title 去除两端空白后为 1–200 字符，source 最多 200 字符，可以为空。
+
+冲突与删除契约：
+
+- 会话执行中或存在 running 轮次时，改名/删除返回 409 session_busy；待审批返回 409 approval_pending，需先批准、拒绝或处理到期。删除后历史、审批查看、JSON/SSE 新消息与恢复均返回 404；重复本人 DELETE 返回 204，其他人仍为 404。
+- 文档仅 ready/failed 可编辑元数据，索引、删除中或已删除返回 409 document_busy；不触发 embedding 或重新索引，后续检索从 PG 回填新 title/source。已保存的历史引用仍保留原快照。
+- 知识库改名允许与问答并行，不改变范围或索引；文档编辑/删除沿用文档级互斥。知识库删除遇到在途导入/检索/清理/编辑/会话创建返回 409 knowledge_base_busy；仍被任意未删除会话引用时返回 409 knowledge_base_in_use，须先删除关联会话。单 worker 内会话创建持有知识 Service 的公共访问租约直到事务提交，避免删除与新引用竞态。
+- 知识库删除先将库标记 deleting、文档标记 deleted，使后续使用立即失败，再清理 Milvus collection，最后标记库 deleted。清理失败不返回成功，库进入 delete_failed（存储错误 503，时限耗尽 504）；deleting/delete_failed 状态禁止导入、检索与新会话引用，返回 409 knowledge_base_busy。可重复 DELETE 重试；进程中断可能留下 deleting，重建后同样显式 DELETE 恢复。成功后普通访问 404，重复本人 DELETE 为 204。
+- 逻辑删除保留 PG 原文/分块、公开历史、官方 checkpoint、审批快照及审计；不清理独立文件、长期记忆或备份。知识库删除清理的是派生向量。此接口不提供彻底擦除或恢复；迁移降级会撤销删除标记，已删除资源可能重新可见，不能作为生产回滚方法。
+
+仍仅支持单进程单 worker；未增加文档正文版本编辑、批量删除、账号共享或后台任务。
+
+## M8：PDF、DOCX 上传与解析（2026-12-02）
+
+`POST /api/v1/knowledge-bases/{kb_id}/documents/upload` 使用 `multipart/form-data`，字段为必填 `file`、必填 `title`（去首尾空白后 1–200 字符）及可选 `source`（最多 200 字符），额外字段返回 422。需 Bearer 认证；Service 在解析前验证知识库归属，越权与不存在均返回 404。客户端文件名去掉目录后须为 1–200 字符且不含控制字符，只作格式判断和默认来源标签，不作为服务器路径；扩展名不区分大小写，MIME 声明不能绕过实际格式解析。
+
+单文件最多 **10 MiB**，含 multipart 的整个请求体最多 **11 MiB**；读取时累计字节数，无 Content-Length 的流式请求也受限。解析结果最多 **100000 字符**（含 PDF 页标记和分隔符），PDF 最多 **200 页**，解码后的 PDF 页面内容流合计最多 **20 MiB**，DOCX ZIP 条目解压大小合计最多 **20 MiB**。文件、请求体、页数、展开大小或正文超限均为 413，拒绝截断后假装完整入库。
+
+PDF 使用 pypdf 提取文本，每个有正文的页面添加 `（PDF 第 N 页）` 标记；拒绝加密文件，不做 OCR。DOCX 使用 python-docx，依正文顺序提取段落与普通表格，单元格用制表符分隔。旧 `.doc`、`.docm` 及其他格式返回 415；复杂版式、嵌套表格、页眉页脚、批注和修订内容不作完整提取保证。引用继续使用原 document/chunk ID、title/source，页标记保留在提取正文中，没有新增页坐标引用字段。
+
+| 情况 | HTTP | detail.code |
+| --- | --- | --- |
+| 文件或请求体超限 | 413 | payload_too_large |
+| 页数、展开大小或解析正文超限 | 413 | document_too_large |
+| 不支持的扩展名 | 415 | unsupported_file_type |
+| 零字节文件 | 422 | empty_file |
+| 损坏、格式与内容不符、无法解析 | 422 | invalid_file |
+| 加密 PDF | 422 | encrypted_file |
+| 空白文档或扫描图片无可提取正文 | 422 | empty_document |
+| 解析与索引超过共同期限 | 504 | execution_timeout |
+
+解析失败不创建文档/chunk 或向量。解析成功后复用知识 Service 的文本分块、embedding、索引可见性确认及 ready/failed 状态；成功返回 201 和已有 DocumentResponse。未传 source 时使用去目录后的文件名，用户指定的 source 仍只作标签，不抓取 URL。仅持久化提取正文与元数据，不保存上传二进制原件或提供原文件下载。
+
+解析与入库共用原 120 秒执行期限；解析在线程中执行，取消或超时后迟到的解析结果不会进入索引。线程取消不等于强制终止第三方解析器，展开大小检查也不构成解析进程的硬内存隔离。开始入库后失败沿用原 document_id 查询和显式索引重试，不重新解析原件；重复上传会新建文档。整个解析/入库期间持有知识库在途访问，整库删除返回 409。没有新增 Agent 写工具或扩大审批范围。
+
+## M9.1：检索评测工具（2026-12-02）
+
+固定样例与 `scripts.evaluate_retrieval` 通过现有知识 HTTP 接口评测，不新增业务接口。Recall@K 按预期证据原文和所属文档去重计数；MRR@K 按首个相关片段计分；无答案问题的两项排名指标为 null，单独记录非空返回率。多轮原始追问与人工补全查询分组，补全组不进入主汇总，不表示已实现查询改写。耗时计客户端搜索请求，包含 embedding、向量查询、PG 回填和实际所用传输，排除预热/导入/清理。
+
+执行必须显式声明模型标签与 real_embedding / deterministic_smoke 证据类型；使用认证主体新建独立评测库。结束或失败时尝试清理本次已取得 ID 的库，清理失败使评测失败，不删除已有库。沿用 M7 逻辑删除和向量清理，原文仍在 PG；默认输出到 Git 忽略目录，不记录凭据或返回片段全文。语料、运行参数与可重复对照规则见[评测说明](../evaluations/retrieval/README.md)。真实模型基线待单独执行。
