@@ -19,6 +19,13 @@ class Settings(BaseSettings):
     milvus_token: SecretStr = SecretStr("")
     milvus_database: str = "default"
     storage_timeout_seconds: float = Field(default=3, gt=0, le=30)
+    python_sandbox_image: (
+        Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")] | None
+    ) = None
+    shell_sandbox_image: (
+        Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")] | None
+    ) = None
+    file_output_root: Path | None = None
     workspace_root: Path | None = None
     runtime_skills_root: Path | None = None
     summary_trigger_tokens: int = Field(default=8000, ge=1)

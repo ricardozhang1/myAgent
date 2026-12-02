@@ -28,3 +28,27 @@ class Approval:
     status: Literal["pending", "approved", "rejected", "expired"]
     expires_at: datetime
     decided_by: UUID | None = None
+
+
+class FileWrite(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str = Field(min_length=1, max_length=500)
+    content: str = Field(max_length=20000)
+    mode: Literal["overwrite", "append"] = "overwrite"
+    expected_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class PythonExecution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(min_length=1, max_length=20000)
+    inputs: dict[str, Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]] = Field(
+        default_factory=dict, max_length=10
+    )
+
+
+class ShellExecution(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    command: str = Field(min_length=1, max_length=20000)
+    inputs: dict[str, Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]] = Field(
+        default_factory=dict, max_length=10
+    )

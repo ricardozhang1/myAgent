@@ -290,3 +290,56 @@ data: {"session_id":"<session-id>","status":"completed","answer":"你好，有�
 审批对应唯一 document_id，知识 Service 复用现有入库流程；已有相同内容的 ready 文档直接返回，已有未完成或不同内容记录返回冲突，不重新分块或另建文档。失败索引使用已存在的显式重试 API。其余跨资源自动恢复、客户端决定重放、自动重试和执行恰好一次保证均未引入。
 
 `0004` 增加 knowledge_approvals 表与 awaiting_approval 状态；降级删除审批记录，将暂停轮次安全转换为 failed、会话 needs_recovery，保留知识内容和公开历史。应用启动不自动迁移。本阶段未开放 Shell、文件写入、删除/覆盖知识工具或通用审批流程。
+
+## 经审批的隔离文件写入（M6.3）
+
+设置 `FILE_OUTPUT_ROOT` 为服务专用的本地输出目录后，Agent 增加 `write_sandbox_file(proposal)`；未配置时不登记。输出位置为 `<FILE_OUTPUT_ROOT>/<owner UUID>/<文件名>`，不同会话同所有者共享文件，其他调用者不可通过工具访问。目录应仅由本服务管理，不得指向源码、WORKSPACE_ROOT、凭据或其他应用数据目录；外部程序同时修改该目录不在并发保证内。
+
+proposal 包含 `path`（单层普通文件名）、`content`（UTF-8 文本最多 20000 字符）、`mode`（overwrite/append，默认 overwrite）与 `expected_sha256`。摘要为 null 时仅允许创建新文件；覆盖或追加已有文件必须携带原文件 SHA-256。`read_sandbox_file(path)` 读取本人输出文件，返回正文与摘要，供下一轮提案使用。拒绝路径穿越、符号链接、隐藏文件和私钥名称；不创建任意子目录，不执行文件。
+
+复用会话审批查询与 JSON/SSE resume：批准前不写文件，原样批准或拒绝；每轮最多一个写提案（知识入库和文件写入合计）。审批仍为 15 分钟、所有者限定、一次消费，绑定工具名、参数与 checkpoint。批准时再次检查摘要，文件变化则本轮失败且不覆盖。使用临时文件和原子替换，写入结果只含文件名、字节数和新摘要；SSE 工具进度不输出正文。文件写入成功后若模型回答或公开提交失败，文件可能已保存，应先读取确认，禁止自动重放。
+
+本阶段实现文件创建、覆盖、追加和读取；Shell、脚本执行及文件删除未启用。运行仍限单进程单 worker。审批存储沿用现有 `knowledge_approvals.action` JSONB，无新迁移；文件审批中的 `document_id` 是沿用表结构的预留标识，不表示知识文档。
+
+## 经审批的隔离 Python 与文件处理（M6.4）
+
+Python 与 Shell 工具仅将容器内脚本的 stdout/stderr 合并为执行结果；宿主 gRPC 和 Docker CLI 的 stderr 诊断留在服务日志，不交给模型。脚本 stderr 仍纳入原有输出字节上限。
+
+用户确认用途为运行 Python 脚本和文件处理。配置 `PYTHON_SANDBOX_IMAGE` 为已安装可信镜像的完整 `sha256:<64位摘要>` 后登记 `run_python(proposal)`；不配置则不登记，不回退宿主执行。镜像须提供 python3，禁止内置凭据或自动卷，建议使用专用最小 Python 镜像；服务进程需要 Docker CLI 和 daemon 权限。配置指向服务端受控环境，禁止接收客户端镜像、Docker 参数或任意挂载路径。Docker 参数依据[官方运行文档](https://docs.docker.com/engine/containers/run/)。
+
+proposal 包含 `code`（1–20000 字符）与 `inputs`（最多 10 个“本人输出文件名 → SHA-256”条目，默认空）。先用 read_sandbox_file 获取摘要；审批展示完整代码和输入摘要。沿用原有所有者认证、15 分钟、原样批准/拒绝、一次消费、checkpoint 绑定和本轮剩余预算；与知识/文件写入合计每轮最多一次提案。批准执行前重读本人的文件并核对摘要，变化或不存在则失败；不读取其他所有者文件。
+
+每次执行新建禁网容器，不挂载宿主目录、Docker socket、凭据或工作区；非 root UID/GID 65534、只读根目录、drop ALL capabilities、no-new-privileges，保留 Docker 默认 seccomp。CPU 1 核、内存/交换总限 128 MiB、32 个进程，/work 为 16 MiB noexec/nosuid/nodev 临时文件系统，单文件 1 MiB 限制；只通过 stdin 复制指定文本输入，固定启动 python3 -I -B。脚本总执行限 30 秒（还受本轮剩余时间约束），stdout/stderr 合并最多 20000 字节。超时、取消、输出超限或非零退出使本轮失败，finally 强制删除本次容器；不重试脚本。
+
+脚本可使用镜像中已有 Python 库处理临时文件，结果须 print 返回；仅成功退出才把结果交给模型。工具正文与代码不进入 SSE 工具进度，模型可在最终回答中表达处理结果。容器文件全部丢弃，原始文件不被修改；需要持久化结果时在下一轮通过现有 write_sandbox_file 另行审批。本阶段支持文本文件副本处理，不增加任意 Shell、在线 pip、二进制文件导出、持久化目录挂载或宿主执行。
+
+容器隔离依赖可信 Docker daemon/镜像和宿主内核，不宣称虚拟机级隔离；服务异常退出或 daemon 不可用时无法保证即时清理，运维按 myagent-python- 前缀核查遗留容器。服务仍仅单进程单 worker。无新数据库迁移，pending 快照复用现有审批存储；running 不自动重放。
+
+
+## M6.5 知识研究子 Agent
+
+通过现有 JSON/SSE 问答请求委派多步知识研究与资料整理，例如“研究当前知识库的部署要求，整理步骤并标注来源”。主 Agent 可调用 research_knowledge(task)，子 Agent 仅能搜索及补读当前会话的知识库。每次只收到委派任务和可信知识范围，独立消息，不保存独立会话，不向其授予写入、Python 或递归委派权限。
+
+复用当前聊天模型与本轮 20 次模型调用、120 秒执行预算，超时或断连取消整个未完成执行。子 Agent 返回最长 20000 字符的研究报告，证据编号并入本轮 evidence，最终回答沿用既有引用校验和公开历史提交。研究失败不返回成功，未知引用拒绝。无命中时明确说明证据不足。
+
+SSE 仅公开委派工具开始/完成；不公开任务参数、子 Agent 文本增量或工具正文。主 Agent 的最终回答可以使用研究结论与引用。现有知识归属及范围校验对每次子 Agent 工具调用同样生效。无需新配置、迁移或 HTTP 接口。
+
+## M6.6 长期记忆（已实现）
+
+确认范围：用户明确要求保存的偏好和事实，按可信 owner_id 隔离、跨会话访问，不自动提取。HTTP POST `/api/v1/memories` 接受 content（非空、含非空白字符、最多 1000 字符、拒绝额外字段），返回 201 与 id/content/created_at。GET 集合支持 query（最多 200 字符，大小写不敏感字面子串）、limit（默认 10、1–20）、offset（默认 0、非负），按 created_at/id 降序分页。GET/DELETE `/{id}` 仅本人可操作，他人/不存在为 404；DELETE 为物理删除，成功 204，重复 404。未认证 401，未配置认证/存储不可用 503。全部沿用 Bearer 身份，无客户端 owner 入口。
+
+Agent remember(proposal.content) 走官方 HITL，复用现有审批查询/resume、一次写提案/轮、15 分钟到期、原样绑定、所有者决定、拒绝不写、重复决定 409、pending 跨重建恢复与同轮预算。审批 document_id 充当固定 memory_id，重复同 ID/同内容存储不另建项，冲突拒绝；写成功后问答失败仍可能保留记忆。HTTP 直接保存是用户明确请求，不经过 Agent 审批。首版不提供 Agent 删除或覆盖工具，用户通过 HTTP 删除再新增。
+
+recall_memories(query) 只读本人最近十条匹配记忆，使用注入的同一 MemoryService，空 query 列表，不进行语义排序。模型根据任务决定是否读取，个性化问题提示先查询；提示词约束不等于真实模型质量保证。记忆不用 [n] 知识证据编号。研究子 Agent 不获此工具。工具正文及参数不投影到 SSE，最终回答可表达记忆信息。
+
+删除停止新查询，不清除已存在的公开历史、checkpoint、审批快照、备份及在途模型输入。记忆正文属于不可信数据，不作为系统指令或授权。无自动采集、后台整理、embedding、TTL 或共享策略。部署需显式迁移至 0005；降级删除 memories，保留上述会话/审批副本。运行仍单进程单 worker。
+
+## 经审批的隔离 Shell（M6.7）
+
+配置 `SHELL_SANDBOX_IMAGE=sha256:<可信本地镜像完整ID>` 后登记 `run_shell(proposal)`，镜像必须含 `python3` 和 `/bin/sh`，未配置时不登记。proposal 为 `command`（1–20000 字符）和可选 `inputs`（最多 10 项本人输出文件名到 SHA-256 的映射）。例如 `{"command":"cat data.txt | tr a-z A-Z","inputs":{"data.txt":"<文件摘要>"}}`。文件副本在 `/work`，批准时重新核对归属与摘要。
+
+复用现有审批查看与 JSON/SSE resume，原样批准前不执行；每轮与其他写工具合计最多一次，15 分钟过期、所有者限定、重复决定不再执行。恢复继续使用本轮剩余模型/时间预算。SSE 工具事件不包含命令、输入正文或原始输出；最终回答可表达处理结果。
+
+命令通过容器 `/bin/sh -c` 执行，支持管道和重定向。沿用 PythonRunner 的一次性 Docker：禁网、非 root、只读根目录、无宿主挂载或环境透传、128 MiB 内存、1 CPU、32 PID、16 MiB 工作区；最长 30 秒且受本轮剩余时间约束，合并 stdout/stderr 最多 20000 字节。非零退出、超时、超量或取消使本轮失败并清理容器，无宿主执行回退。仅镜像预装命令可用，不在线安装依赖。
+
+容器文件全部丢弃，输入原件不变；持久化结果需下一轮单独申请文件写审批。本阶段不提供宿主项目构建、网络访问、目录挂载、文件删除或二进制导出，不修改部署配置。审批沿用现有 action JSONB，无新增迁移；部署仍需现有 0005，并只运行一个 worker。

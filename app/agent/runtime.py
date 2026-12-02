@@ -72,6 +72,7 @@ class AgentRuntime:
                     if (
                         isinstance(chunk, AIMessageChunk)
                         and metadata.get("langgraph_node") == "model"
+                        and metadata.get("lc_agent_name") != "knowledge_researcher"
                     ):
                         text = "".join(
                             b["text"] for b in chunk.content_blocks if b["type"] == "text"

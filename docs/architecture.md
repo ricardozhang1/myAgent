@@ -242,3 +242,34 @@ M3 的管理 HTTP 接口由调用者显式导入知识，不登记为 Agent 写�
 - 暂停保留同一逻辑 turn，持久化当前 evidence、model_calls、remaining_seconds；不把等待 15 分钟审批的时间算进执行预算。恢复时重新注入身份/知识范围，按同一个官方 thread_id 和精确 interrupt ID 恢复。checkpointer 与业务审批是先后提交，不宣称原子事务：审批事务失败阻断会话，不能返回暂停成功。
 - 尚未消费的审批可在新应用生命周期的连接池/saver/图中恢复。决定先消费再执行，已接受决定在中断后不会自动重放；running 启动恢复继续按失败处理。工具写入和最终问答分属不同提交边界，文档可能 ready 而公开回答失败；固定 document_id 和查询/显式索引重试提供可观察结果，不伪称“恰好一次”。
 - 0004 为审批新增独立表，外键关联 turn 且一轮一项审批。status/决定时间/决定主体及 JSON 类型有数据库约束；降级将暂停轮次安全失败并丢弃审批，保留知识文档与公开历史。未修改旧迁移或官方 checkpoint 表。
+
+## M6.3 隔离文件写工具
+
+参考 WeKnora `internal/agent/tools/sandbox_write.go` 的 overwrite/append 与输出不回显正文约定，以及 `internal/localsandbox/service_file.go` 的审批和原文件变更保护；未移植其执行引擎或 Shell。FileWrite 为纯数据，Agent 工具仅核对可信审批并调用注入回调；FileService 管路径规则、原文摘要与单进程写互斥，FileRepo 管目录描述符读取和临时文件原子替换。core 注入 FILE_OUTPUT_ROOT，Agent 不导入 Service/Repo。
+
+现有官方 HITL、审批 action 快照与 HTTP resume 扩展支持 write_sandbox_file，保持一轮一个写提案及单次决定消费。文件使用 0700 所有者目录、0600 输出文件，拒绝链接目录/目标。小文件同步 I/O 在持锁期间完成，避免请求取消后后台线程继续写；不提供网络文件系统延迟保证。输出根目录需由部署方独占管理；摘要在本服务串行访问下防止旧内容覆盖，不能阻止外部进程并发写。文件与 PG/checkpoint 无跨存储事务，批准后的失败不能自动重放。沿用 knowledge_approvals 表，document_id 对文件 action 无文档语义，无新迁移。
+
+## M6.4 隔离 Python 执行
+
+新增 app/runners/python_runner.py 作为 Docker 进程适配，只承担异步子进程、受控参数、限时限量输出及容器清理，不访问业务表。PythonService 验证提案和输入文件摘要，通过 FileService 公共 read 接口复用所有者文件规则，再调用注入的 runner。Agent 的 run_python 仅调用注入的 execute，并核对可信审批与 tool_call_id；不导入 Service/Repo。core 读取服务端固定镜像 ID 并装配，SessionService 复用原审批事务与恢复流程，Model 保存纯提案与可信执行上下文。未新增 HTTP 接口或迁移。输入经 stdin 复制，输出为有上限的文本，不暴露持久化目录给容器。
+
+
+## M6.5 知识研究子 Agent
+
+app/agent/tools/research.py 使用官方 create_agent 构建命名 knowledge_researcher，以 @tool research_knowledge 封装异步调用。core 复用同一模型客户端，明确注入知识工具，子图 checkpointer=False，每次只提交任务消息。服务层、存储层和 HTTP 层无新增职责。
+
+子图仅持有两个只读知识工具；共享注入的 KnowledgeContext 以传播 owner/scope、汇集本轮 evidence 与扣减模型预算，不复制父消息和审批权限。主图工具中间件输出委派进度，AgentRuntime 使用官方 lc_agent_name 排除子图文本增量。执行期限及取消由原 SessionService/AgentRuntime 负责，不建立后台任务队列或新的 Agent 循环。工具模式参考 [LangChain 官方子 Agent 文档](https://docs.langchain.com/oss/python/langchain/multi-agent/subagents)。
+
+## M6.6 长期记忆
+
+MemoryController 只定义请求和查询参数；MemoryRouter 认证并调用 MemoryService，MemoryView 负责响应结构。MemoryService 管所有者边界、固定 ID 幂等与事务，MemoryRepo 管明确 SQL，Memory/MemoryProposal 是纯数据。core 注入 Service，Agent remember/recall_memories 通过注入的可调用对象复用 Service，无反向导入。
+
+0005 使用独立 memories 业务表（UUID、owner_id、content、created_at）和所有者/时间索引。已参考 [LangChain 长期记忆 Store](https://docs.langchain.com/oss/python/langchain/long-term-memory) 的跨会话及用户隔离概念；本阶段需要显式资源查询/删除、固定审批标识和 Service 事务边界，沿用现有 PostgreSQL Repo，不增加通用 Store 或向量索引。checkpoint 仍仅管理会话状态，Milvus 仍仅服务知识检索。
+
+审批 action JSONB 支持 remember，沿用 document_id 预分配记忆 ID，无审批表变更。恢复时校验原 action、owner 与中断，注入 approved_memory 后工具核对 call ID/原样参数。记忆工具不授予知识研究子图。服务只在新查询时应用删除，历史/checkpoint/审批副本和在途输入不撤回，不将物理删除业务行描述成全链路遗忘。
+
+## M6.7 隔离 Shell
+
+PythonRunner 在容器固定引导程序内使用 `os.dup2(1, 2)` 合并脚本 stdout/stderr，宿主 Docker CLI 的 stderr 继承服务日志通道。避免宿主 gRPC fork 诊断混入工具数据；不匹配或过滤诊断字符串，不调整全局 gRPC 日志级别，不放宽文件描述符继承限制。ShellRunner exec 后沿用该容器内描述符绑定，输出上限和取消清理保持原规则。
+
+ShellExecution 为纯提案数据；run_shell 工具核对可信审批后调用注入的 ShellService。Service 校验本人文件名、归属和审批后摘要，FileService 提供原文；ShellRunner 复用 PythonRunner 的输入副本、容器资源约束、输出限制与取消清理，在容器 Python 引导后以 os.execv 替换为 /bin/sh。宿主始终使用异步 create_subprocess_exec 调用 Docker，用户命令不进入宿主 Shell 或 Docker 参数。独立 SHELL_SANDBOX_IMAGE 配置避免启用 Python 时隐式开放 Shell；镜像需提供 Python3 和 /bin/sh。SessionService 复用原 checkpoint/HITL 快照绑定、一次消费和本轮预算，不增加审批框架或迁移。

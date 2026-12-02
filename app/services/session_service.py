@@ -17,15 +17,25 @@ from openai import APIError
 from psycopg import AsyncConnection
 from psycopg import Error as PostgresError
 from psycopg_pool import PoolTimeout
-from pydantic import ValidationError
 
 from app.agent.runtime import AgentResultError, AgentRuntime
 from app.agent.tools.files import FileToolError
-from app.models.approval import Approval, KnowledgeImport
+from app.models.approval import (
+    Approval,
+    FileWrite,
+    KnowledgeImport,
+    PythonExecution,
+    ShellExecution,
+)
+from app.models.memory import MemoryProposal
 from app.models.session import AgentEvent, KnowledgeContext, PublicMessage, Session
 from app.repos.approval_repo import ApprovalRepo
 from app.repos.session_repo import SessionRepo
+from app.services.file_service import FileService, FileWriteError
 from app.services.knowledge_service import KnowledgeError, KnowledgeService
+from app.services.memory_service import MemoryError, MemoryService
+from app.services.python_service import PythonService
+from app.services.shell_service import ShellService
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +48,7 @@ class SessionError(Exception):
 
 
 def execution_error(error: Exception) -> SessionError:
-    if isinstance(error, KnowledgeError):
+    if isinstance(error, (KnowledgeError, MemoryError)):
         return SessionError(error.code, error.message)
     if isinstance(error, SessionError):
         return error
@@ -48,6 +58,8 @@ def execution_error(error: Exception) -> SessionError:
         return SessionError("execution_timeout", "本轮执行超过时限，请创建新会话。")
     if isinstance(error, (PostgresError, PoolTimeout)):
         return SessionError("storage_unavailable", "会话存储不可用。")
+    if isinstance(error, FileWriteError):
+        return SessionError("tool_failed", str(error))
     if isinstance(error, FileToolError):
         return SessionError("tool_failed", "文件工具访问被拒绝或超过输出限制。")
     if isinstance(error, (APIError, AgentResultError)):
@@ -78,6 +90,10 @@ class SessionService:
         timeout: float = 120,
         knowledge: KnowledgeService | None = None,
         approvals: ApprovalRepo | None = None,
+        files: FileService | None = None,
+        python: PythonService | None = None,
+        shell: ShellService | None = None,
+        memory: MemoryService | None = None,
     ) -> None:
         self.connections = connections
         self.repo = repo
@@ -85,6 +101,10 @@ class SessionService:
         self.timeout = timeout
         self.knowledge = knowledge
         self.approvals = approvals
+        self.files = files
+        self.python = python
+        self.shell = shell
+        self.memory = memory
         self.busy: set[UUID] = set()
 
     def require_storage(self) -> None:
@@ -166,26 +186,50 @@ class SessionService:
         if self.approvals is None:
             raise SessionError("approval_not_configured", "请配置审批存储。")
         if turn.resume is not None:
-            raise AgentResultError("同一轮不能再次申请知识入库")
+            raise AgentResultError("同一轮不能再次申请写入")
         request = interruption["request"]
-        if request.get("name") != "import_knowledge" or set(request.get("args", {})) != {
-            "proposal"
-        }:
+        if request.get("name") not in {
+            "import_knowledge",
+            "write_sandbox_file",
+            "run_python",
+            "run_shell",
+            "remember",
+        } or set(request.get("args", {})) != {"proposal"}:
             raise AgentResultError("知识入库审批格式无效")
         try:
-            proposal = KnowledgeImport.model_validate(request["args"]["proposal"])
-        except ValidationError:
-            raise AgentResultError("知识入库提案参数无效") from None
-        self.knowledge.check_scope(proposal.knowledge_base_id, turn.context.knowledge_base_ids)
-        await self.knowledge.validate_scope(
-            (proposal.knowledge_base_id,), owner_id=turn.session.owner_id
-        )
+            if request["name"] == "remember":
+                if self.memory is None:
+                    raise AgentResultError("记忆未配置")
+                self.memory.require_storage(turn.session.owner_id)
+                MemoryProposal.model_validate(request["args"]["proposal"])
+            elif request["name"] == "run_python":
+                if self.python is None:
+                    raise AgentResultError("隔离 Python 未配置")
+                self.python.validate(PythonExecution.model_validate(request["args"]["proposal"]))
+            elif request["name"] == "run_shell":
+                if self.shell is None:
+                    raise AgentResultError("隔离 Shell 未配置")
+                self.shell.validate(ShellExecution.model_validate(request["args"]["proposal"]))
+            elif request["name"] == "write_sandbox_file":
+                if self.files is None:
+                    raise AgentResultError("文件写入未配置")
+                self.files.validate(FileWrite.model_validate(request["args"]["proposal"]))
+            else:
+                proposal = KnowledgeImport.model_validate(request["args"]["proposal"])
+                self.knowledge.check_scope(
+                    proposal.knowledge_base_id, turn.context.knowledge_base_ids
+                )
+                await self.knowledge.validate_scope(
+                    (proposal.knowledge_base_id,), owner_id=turn.session.owner_id
+                )
+        except ValueError:
+            raise AgentResultError("写入提案参数无效") from None
         approval = Approval(
             uuid4(),
             turn.id,
             interruption["interrupt_id"],
             request["tool_call_id"],
-            {"name": "import_knowledge", "args": request["args"]},
+            {"name": request["name"], "args": request["args"]},
             {
                 "evidence": turn.context.evidence,
                 "model_calls": turn.context.model_calls,
@@ -241,7 +285,7 @@ class SessionService:
                         )
                     if resume is None:
                         if session.status == "awaiting_approval":
-                            raise SessionError("approval_pending", "请先处理本轮知识入库审批。")
+                            raise SessionError("approval_pending", "请先处理本轮写入审批。")
                         stats = await self.repo.stats(connection, id)
                         if stats["running"]:
                             raise SessionError(
@@ -284,7 +328,7 @@ class SessionService:
                                 "interrupt_id": approval.interrupt_id,
                                 "request": {
                                     "type": "tool_approval",
-                                    "name": "import_knowledge",
+                                    "name": approval.action["name"],
                                     "args": approval.action["args"],
                                     "tool_call_id": approval.tool_call_id,
                                 },
@@ -308,7 +352,54 @@ class SessionService:
                             decision = resume[1]
                             if decision not in {"approve", "reject"}:
                                 raise SessionError("approval_consumed", "审批决定无效。")
-                            if decision == "approve":
+                            if (
+                                decision == "approve"
+                                and approval.action["name"] == "write_sandbox_file"
+                            ):
+                                if self.files is None:
+                                    raise AgentResultError("文件写入未配置")
+                                proposal = FileWrite.model_validate(
+                                    approval.action["args"]["proposal"]
+                                )
+                                self.files.validate(proposal)
+                                context.approved_file_write = {
+                                    "tool_call_id": approval.tool_call_id,
+                                    "proposal": proposal.model_dump(mode="json"),
+                                }
+                            elif decision == "approve" and approval.action["name"] == "run_python":
+                                if self.python is None:
+                                    raise AgentResultError("隔离 Python 未配置")
+                                proposal = PythonExecution.model_validate(
+                                    approval.action["args"]["proposal"]
+                                )
+                                self.python.validate(proposal)
+                                context.approved_python = {
+                                    "tool_call_id": approval.tool_call_id,
+                                    "proposal": proposal.model_dump(mode="json"),
+                                }
+                            elif decision == "approve" and approval.action["name"] == "run_shell":
+                                if self.shell is None:
+                                    raise AgentResultError("隔离 Shell 未配置")
+                                proposal = ShellExecution.model_validate(
+                                    approval.action["args"]["proposal"]
+                                )
+                                self.shell.validate(proposal)
+                                context.approved_shell = {
+                                    "tool_call_id": approval.tool_call_id,
+                                    "proposal": proposal.model_dump(mode="json"),
+                                }
+                            elif decision == "approve" and approval.action["name"] == "remember":
+                                if self.memory is None:
+                                    raise AgentResultError("记忆未配置")
+                                self.memory.require_storage(owner_id)
+                                context.approved_memory = {
+                                    "tool_call_id": approval.tool_call_id,
+                                    "memory_id": str(approval.document_id),
+                                    "proposal": MemoryProposal.model_validate(
+                                        approval.action["args"]["proposal"]
+                                    ).model_dump(mode="json"),
+                                }
+                            elif decision == "approve":
                                 context.approved_import = {
                                     "tool_call_id": approval.tool_call_id,
                                     "document_id": str(approval.document_id),

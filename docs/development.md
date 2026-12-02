@@ -153,3 +153,21 @@ M3 使用确定性 embedding 驱动真实 PG/Milvus，只证明存储与业务�
 独立 PG 迁移到 head 后设置 MYAGENT_TEST_DATABASE_URL，额外验证暂停公开事务失败回滚；同时配置独立 MYAGENT_TEST_MILVUS_URI 后，运行真实应用生命周期重建、批准/拒绝/过期、真实入库/检索/稳定 document_id，以及入库成功但问答提交失败的边界。测试使用确定性聊天与 embedding，不评估真实模型的提案质量。
 
 部署显式迁移至 0004。pending 审批可以跨进程重建恢复，running 仍在启动时失败；只支持一个 worker，不并行运行迁移或多个应用进程。0004 降级删除审批，并将暂停轮次转为失败，升降级验证只能使用可丢弃测试库。实际文档状态与审批决定状态分别查询，不能把 approved 当成问答/索引完成，也不能对失败请求盲目重发写入。
+
+## M6.4 验证入口
+
+默认 pytest 验证官方图 HTTP/SSE 审批与输入文件规则，不需要 Docker 或模型密钥。显式设置 `MYAGENT_TEST_PYTHON_IMAGE=sha256:<可信本地镜像完整ID>` 后运行 `.venv/bin/pytest -q tests/test_python_execution.py`，额外创建一次性、无挂载容器验证实际隔离与异常清理；需要 Docker daemon 权限，不自动拉取镜像。全量 SSE 回归需本机临时监听端口。不要并发运行该 Docker 专项测试，其最终按 myagent-python- 前缀断言无遗留测试容器。
+
+## M6.6 验证入口
+
+`.venv/bin/pytest -q tests/test_memories.py` 使用脚本模型驱动官方 HITL 与本机 HTTP SSE，验证手动 CRUD、参数/归属、审批批准/拒绝/到期、重复决定、持久化替身重建与跨会话读取/删除。配置已迁移至 0005 的独立 `MYAGENT_TEST_DATABASE_URL` 后额外运行真实 PG 记忆持久化、固定 ID 复用和 pending 审批在新连接池/saver/图/Service 中恢复。无需真实模型或 Milvus，实时 HTTP 用例需要临时本机端口权限。
+
+部署显式升级至 0005。降级会删除全部记忆，必须只在可丢弃测试库验收。不要把删除记忆行当成清除审批、历史和 checkpoint；涉及这些副本的清理需要单独需求。
+
+## M6.7 验证入口
+
+`.venv/bin/pytest -q tests/test_shell_execution.py` 验证真实官方图的 HTTP/SSE 审批批准/拒绝、重复决定、输入归属和摘要。显式设置 `MYAGENT_TEST_SHELL_IMAGE=sha256:<可信本地镜像完整ID>` 后额外验证 Docker 执行、失败、输出超量、超时与取消；需 Docker daemon 权限，镜像应含 python3、/bin/sh 和测试所用 POSIX 命令，不自动拉取。测试复用 PythonRunner 容器前缀 myagent-python-，不要与 Python Docker 专项并发执行。默认无需模型密钥。
+
+配置已迁移至 0005 的独立 `MYAGENT_TEST_DATABASE_URL` 后，还验证 Shell pending 审批在新连接池、官方 saver、图和 Service 中恢复后的批准/拒绝/过期，以及消费决定后再次重建不可重复执行。PG 用例使用计数执行替身，实际 Docker 隔离由上述显式镜像专项独立验证。可用 `.venv/bin/pytest -q tests/test_memories.py tests/test_shell_execution.py` 同时验收长期记忆与 Shell 持久化。
+
+曾观察到 macOS 中 Milvus gRPC 初始化后启动 Docker 的 fork 诊断混入工具输出。Runner 已将脚本 stderr 的合并移至容器内部，宿主 stderr 留在服务日志；保留 close_fds 默认行为和原输出断言。配置独立 PG/Milvus 及两种可信镜像后，直接用 `.venv/bin/pytest -q` 验证同进程组合。新增 `tests/test_storage_integration.py::test_docker_output_with_active_milvus` 验证活跃 Milvus 客户端下 Python/Shell 的 stdout 与 stderr 均正确返回，执行后 Milvus 仍可查询。宿主仍可能输出 gRPC 诊断，但该文本不作为工具结果交给模型。

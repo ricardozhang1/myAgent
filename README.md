@@ -6,6 +6,10 @@
 
 ## 本地启动
 
+本机已有镜像时，可用 `docker compose up -d --wait` 启动项目独立的 PostgreSQL 17 与 Milvus 2.6.11。先在 `.env` 设置 `POSTGRES_PASSWORD`，并让 `DATABASE_URL` 使用相同密码、用户/数据库 `myagent` 与 `127.0.0.1:55432`；Milvus 地址为 `http://127.0.0.1:19530`。Compose 禁止自动拉取镜像，数据保存在 `myagent_postgres_data`、`myagent_milvus_data` 命名卷；端口仅绑定本机。Milvus 采用内嵌 etcd 和本地存储，配置参考[官方 standalone 脚本](https://github.com/milvus-io/milvus/blob/v2.6.11/scripts/standalone_embed.sh)。`docker compose stop` 停止存储，`docker compose up -d --wait` 恢复；不要使用 `down -v`，它会删除数据卷。
+
+本地客户端 token 保存在被忽略的 `.env.client`，可执行 `set -a; source .env.client; set +a` 加载 `MYAGENT_TOKEN`。服务端 `.env` 与该客户端文件均需保密。
+
 Python 3.12+，使用 uv 管理依赖；本机部署，支持服务端登记的多个调用者身份；仍为单进程、单 worker。
 
 ```sh
@@ -155,6 +159,17 @@ curl -N http://127.0.0.1:8000/api/v1/sessions/<session-id>/approvals/<approval-i
 
 部署前显式迁移至 `0004`。降级会删除审批记录，并把暂停轮次转换为失败；此后不能恢复其 checkpoint。当前支持的写操作为文本知识入库，其他写工具、Shell 与通用任务恢复仍待具体需求。
 
+
+## 经审批的隔离文件写入（M6.3）
+
+设置 `FILE_OUTPUT_ROOT` 为服务专用的本地输出目录后，Agent 增加 `write_sandbox_file(proposal)`；未配置时不登记。输出位置为 `<FILE_OUTPUT_ROOT>/<owner UUID>/<文件名>`，不同会话同所有者共享文件，其他调用者不可通过工具访问。目录应仅由本服务管理，不得指向源码、WORKSPACE_ROOT、凭据或其他应用数据目录；外部程序同时修改该目录不在并发保证内。
+
+proposal 包含 `path`（单层普通文件名）、`content`（UTF-8 文本最多 20000 字符）、`mode`（overwrite/append，默认 overwrite）与 `expected_sha256`。摘要为 null 时仅允许创建新文件；覆盖或追加已有文件必须携带原文件 SHA-256。`read_sandbox_file(path)` 读取本人输出文件，返回正文与摘要，供下一轮提案使用。拒绝路径穿越、符号链接、隐藏文件和私钥名称；不创建任意子目录，不执行文件。
+
+复用会话审批查询与 JSON/SSE resume：批准前不写文件，原样批准或拒绝；每轮最多一个写提案（知识入库和文件写入合计）。审批仍为 15 分钟、所有者限定、一次消费，绑定工具名、参数与 checkpoint。批准时再次检查摘要，文件变化则本轮失败且不覆盖。使用临时文件和原子替换，写入结果只含文件名、字节数和新摘要；SSE 工具进度不输出正文。文件写入成功后若模型回答或公开提交失败，文件可能已保存，应先读取确认，禁止自动重放。
+
+本阶段实现文件创建、覆盖、追加和读取；Shell、脚本执行及文件删除未启用。运行仍限单进程单 worker。审批存储沿用现有 `knowledge_approvals.action` JSONB，无新迁移；文件审批中的 `document_id` 是沿用表结构的预留标识，不表示知识文档。
+
 ## 运行时技能与上下文压缩
 
 设置 `RUNTIME_SKILLS_ROOT` 指向服务端维护的可信目录，例如仓库内 `runtime_skills` 的绝对路径。每项技能位于 `<name>/SKILL.md`，YAML frontmatter 包含与目录名相同的 `name` 和非空 `description`，正文为技能规则；示例见 [中文报告技能](runtime_skills/chinese-report/SKILL.md)。目录名为不超过 64 字符的小写字母、数字及连字符，摘要最多 1024 字符，单文件最多 20000 字符，最多 32 项，目录摘要总长最多 20000 字符。拒绝子目录/文件符号链接与非普通文本；无效配置使启动失败。
@@ -188,3 +203,49 @@ uv run --locked pytest
 `app/main.py` 组装应用，`app/core/` 管理配置、客户端与生命周期；健康功能分别位于 `routers/health_router.py`、`services/health_service.py`、`repos/health_repo.py`、`models/health.py`、`views/health_view.py`。无请求参数的健康接口无需空 Controller。会话功能按相同分层组织，`app/agent/` 负责官方图与只读工具；`migrations/` 管理业务迁移，`scripts/init_checkpoint.py` 是独立运维入口。
 
 参考本地 WeKnora 的业务流程与 `learn-claude-code/langchainStudy` 的官方框架用法，不修改或运行参考项目。开发使用 [avoid-overkill](https://github.com/6Kmfi6HP/avoid-overkill/tree/main/skills/avoid-overkill)，本机安装于 `~/.codex/skills/avoid-overkill`；它约束开发助手，未接入产品 Agent 运行时。
+
+## 经审批的隔离 Python 与文件处理（M6.4）
+
+用户确认用途为运行 Python 脚本和文件处理。配置 `PYTHON_SANDBOX_IMAGE` 为已安装可信镜像的完整 `sha256:<64位摘要>` 后登记 `run_python(proposal)`；不配置则不登记，不回退宿主执行。镜像须提供 python3，禁止内置凭据或自动卷，建议使用专用最小 Python 镜像；服务进程需要 Docker CLI 和 daemon 权限。配置指向服务端受控环境，禁止接收客户端镜像、Docker 参数或任意挂载路径。Docker 参数依据[官方运行文档](https://docs.docker.com/engine/containers/run/)。
+
+proposal 包含 `code`（1–20000 字符）与 `inputs`（最多 10 个“本人输出文件名 → SHA-256”条目，默认空）。先用 read_sandbox_file 获取摘要；审批展示完整代码和输入摘要。沿用原有所有者认证、15 分钟、原样批准/拒绝、一次消费、checkpoint 绑定和本轮剩余预算；与知识/文件写入合计每轮最多一次提案。批准执行前重读本人的文件并核对摘要，变化或不存在则失败；不读取其他所有者文件。
+
+每次执行新建禁网容器，不挂载宿主目录、Docker socket、凭据或工作区；非 root UID/GID 65534、只读根目录、drop ALL capabilities、no-new-privileges，保留 Docker 默认 seccomp。CPU 1 核、内存/交换总限 128 MiB、32 个进程，/work 为 16 MiB noexec/nosuid/nodev 临时文件系统，单文件 1 MiB 限制；只通过 stdin 复制指定文本输入，固定启动 python3 -I -B。脚本总执行限 30 秒（还受本轮剩余时间约束），stdout/stderr 合并最多 20000 字节。超时、取消、输出超限或非零退出使本轮失败，finally 强制删除本次容器；不重试脚本。
+
+脚本可使用镜像中已有 Python 库处理临时文件，结果须 print 返回；仅成功退出才把结果交给模型。工具正文与代码不进入 SSE 工具进度，模型可在最终回答中表达处理结果。容器文件全部丢弃，原始文件不被修改；需要持久化结果时在下一轮通过现有 write_sandbox_file 另行审批。本阶段支持文本文件副本处理，不增加任意 Shell、在线 pip、二进制文件导出、持久化目录挂载或宿主执行。
+
+容器隔离依赖可信 Docker daemon/镜像和宿主内核，不宣称虚拟机级隔离；服务异常退出或 daemon 不可用时无法保证即时清理，运维按 myagent-python- 前缀核查遗留容器。服务仍仅单进程单 worker。无新数据库迁移，pending 快照复用现有审批存储；running 不自动重放。
+
+
+## M6.5 知识研究子 Agent
+
+通过现有 JSON/SSE 问答请求委派多步知识研究与资料整理，例如“研究当前知识库的部署要求，整理步骤并标注来源”。主 Agent 可调用 research_knowledge(task)，子 Agent 仅能搜索及补读当前会话的知识库。每次只收到委派任务和可信知识范围，独立消息，不保存独立会话，不向其授予写入、Python 或递归委派权限。
+
+复用当前聊天模型与本轮 20 次模型调用、120 秒执行预算，超时或断连取消整个未完成执行。子 Agent 返回最长 20000 字符的研究报告，证据编号并入本轮 evidence，最终回答沿用既有引用校验和公开历史提交。研究失败不返回成功，未知引用拒绝。无命中时明确说明证据不足。
+
+SSE 仅公开委派工具开始/完成；不公开任务参数、子 Agent 文本增量或工具正文。主 Agent 的最终回答可以使用研究结论与引用。现有知识归属及范围校验对每次子 Agent 工具调用同样生效。无需新配置、迁移或 HTTP 接口。
+
+## 长期记忆（M6.6）
+
+保存用户明确要求记住的偏好与事实，按认证所有者跨会话共享，与会话 checkpoint、公开历史及 RAG 知识分开。部署前显式执行业务迁移到 `0005`；不需要 embedding 或 Milvus。
+
+- `POST /api/v1/memories`：用户直接保存 `{"content":"回答优先使用中文"}`，返回 201。
+- `GET /api/v1/memories?query=中文&limit=10&offset=0`：查询本人记忆；query 是不区分大小写的字面子串，空串按最近创建顺序列出，limit 为 1–20。
+- `GET /api/v1/memories/{id}`：查看本人单项记忆；他人和不存在统一 404。
+- `DELETE /api/v1/memories/{id}`：物理删除该记忆，返回 204；再次删除返回 404。
+
+所有接口使用原有 Bearer Token；正文不接受 owner 字段，每条 1–1000 字符。修改记忆使用删除旧项后新增。直接 HTTP 保存是用户明确操作，不进入 Agent 审批。
+
+在问答中要求“请记住我偏好中文回答”，Agent 可通过 `remember(proposal)` 提案，沿原有审批查看和 JSON/SSE resume 接口原样批准/拒绝。批准前不保存，一轮与其他写入合计最多一个提案，15 分钟到期，重复决定不重复保存。审批的 `document_id` 为记忆预分配 ID，不表示知识文档。`recall_memories(query)` 最多读取本人最近十项，模型按需调用；知识研究子 Agent 没有记忆工具。没有自动从每轮对话提取记忆。
+
+删除后后续记忆查询不可见；已出现在历史、checkpoint、审批快照及在途模型上下文中的内容仍保留，删除接口不提供全链路遗忘。审批快照会保存提案正文，模型读取的记忆会进入当前会话 checkpoint，最终回答也可能引用其内容。记忆是用户数据，不能授予新权限。SSE 不自动输出记忆正文或工具参数，最终回答可以表达相关偏好。保存与问答完成不是单一事务，恢复失败后先查询记忆，不盲目重发。
+
+## 经审批的隔离 Shell（M6.7）
+
+配置 `SHELL_SANDBOX_IMAGE=sha256:<可信本地镜像完整ID>` 后登记 `run_shell(proposal)`，镜像必须含 `python3` 和 `/bin/sh`，未配置时不登记。proposal 为 `command`（1–20000 字符）和可选 `inputs`（最多 10 项本人输出文件名到 SHA-256 的映射）。例如 `{"command":"cat data.txt | tr a-z A-Z","inputs":{"data.txt":"<文件摘要>"}}`。文件副本在 `/work`，批准时重新核对归属与摘要。
+
+复用现有审批查看与 JSON/SSE resume，原样批准前不执行；每轮与其他写工具合计最多一次，15 分钟过期、所有者限定、重复决定不再执行。恢复继续使用本轮剩余模型/时间预算。SSE 工具事件不包含命令、输入正文或原始输出；最终回答可表达处理结果。
+
+命令通过容器 `/bin/sh -c` 执行，支持管道和重定向。沿用 PythonRunner 的一次性 Docker：禁网、非 root、只读根目录、无宿主挂载或环境透传、128 MiB 内存、1 CPU、32 PID、16 MiB 工作区；最长 30 秒且受本轮剩余时间约束，合并 stdout/stderr 最多 20000 字节。非零退出、超时、超量或取消使本轮失败并清理容器，无宿主执行回退。仅镜像预装命令可用，不在线安装依赖。
+
+容器文件全部丢弃，输入原件不变；持久化结果需下一轮单独申请文件写审批。本阶段不提供宿主项目构建、网络访问、目录挂载、文件删除或二进制导出，不修改部署配置。审批沿用现有 action JSONB，无新增迁移；部署仍需现有 0005，并只运行一个 worker。

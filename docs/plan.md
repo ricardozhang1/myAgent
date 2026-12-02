@@ -1,6 +1,175 @@
 # myAgent 项目规划
 
-更新日期：2026-12-01。当前阶段：**M1–M5、M6.1 认证/归属与 M6.2 知识入库审批已完成；其余 M6 能力仍为候选**。
+更新日期：2026-12-02。当前阶段：**M1–M5、M6.1 认证/归属、M6.2 知识入库审批、M6.3 隔离文件写工具、M6.4 隔离 Python 、M6.5 知识研究子 Agent 与 M6.6 长期记忆与 M6.7 隔离 Shell 已完成；其余 M6 能力仍为候选**。
+
+## Milvus / Docker 同进程输出污染修复（2026-12-02）
+
+用户要求继续修复上一轮的组合失败。根因是宿主将 Docker CLI stderr 合并到工具结果管道，gRPC fork 诊断也随之进入数据。PythonRunner 固定引导程序改为容器内 `os.dup2(1, 2)` 合并脚本输出，Docker CLI stderr 继承服务日志；Shell exec 沿用容器描述符。没有字符串过滤、全局日志屏蔽、额外依赖、close_fds 放宽或容器权限变更。
+
+新增真实集成用例 `test_docker_output_with_active_milvus[python/shell]`：保持 Milvus 客户端活跃，运行分别向 stdout/stderr 写入 OUT/ERR 的脚本，严格断言完整结果等于 OUTERR，并再次查询 Milvus。保留宿主合并行为时实测 1 passed / 1 failed，Shell 结果包含 gRPC fork 诊断；将合并移至容器后完整回归通过。
+
+使用独立临时 PostgreSQL 17、Milvus 2.6.11，端口分别 54948、54949；业务迁移 0001–0005 通过。实际验证命令：
+
+```sh
+DATABASE_URL=postgresql://postgres@127.0.0.1:54948/myagent_acceptance .venv/bin/alembic upgrade head
+MYAGENT_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:54948/myagent_acceptance \
+MYAGENT_TEST_MILVUS_URI=http://127.0.0.1:54949 \
+MYAGENT_TEST_SHELL_IMAGE="$IMAGE" MYAGENT_TEST_PYTHON_IMAGE="$IMAGE" .venv/bin/pytest -q
+```
+
+IMAGE 为本机已有 `sha256:fd0f71887cde3d48ca3d8c502a12ca21b8aa87d23df9b9720f76252003dc17c4`。单进程结果 **117 passed、0 skipped、6 warnings**（46.71 秒）。包含真实 Docker 的隔离、错误、超量、超时与取消，以及全部 PG/Milvus 集成。6 条 warning 为既有研究子 Agent durability 提示。Ruff、格式及 `git diff --check` 通过；规格、架构和开发验证入口已同步。
+
+本次实际 Python 为 **3.13.11**，grpcio **1.85.4**；历史记录中的 Python 3.13.3 不作为本次环境信息。模型与 embedding 为替身，未验证真实模型质量或 Python 3.12。宿主诊断日志可能仍出现，但不再作为工具结果传给模型。临时容器及匿名卷已清理，未接触业务存储，未提交或推送。上一节的同进程组合输出限制已由本节修复与验证取代。
+
+## PostgreSQL / Milvus 全量存储集成复验（2026-12-02）
+
+用户要求继续执行，补齐上一轮因缺少独立 Milvus 而跳过的 13 项。使用新建临时 PostgreSQL 17、Milvus 2.6.11，PG 随机端口 62990、Milvus 62999；未连接部署方存储，未拉取镜像。PG 显式迁移 0001–0005 后运行全部用例。
+
+首次同时配置 PG、Milvus 和两种 Docker 测试镜像运行 `.venv/bin/pytest -q`，结果 **113 passed、2 failed、6 warnings**（44.09 秒），无跳过。两个失败为真实 Python/Shell Docker 输出断言：宿主 gRPC 的 `FD from fork parent still in poll list` 诊断文本混入捕获输出，容器预期输出仍在。未过滤诊断文本、放宽断言或调整产品配置。
+
+分进程复验命令：
+
+```sh
+MYAGENT_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:62990/myagent_acceptance \
+MYAGENT_TEST_MILVUS_URI=http://127.0.0.1:62999 \
+.venv/bin/pytest -q -k 'not test_real_docker_python and not test_real_docker_shell'
+
+MYAGENT_TEST_SHELL_IMAGE="$IMAGE" MYAGENT_TEST_PYTHON_IMAGE="$IMAGE" \
+.venv/bin/pytest -q tests/test_python_execution.py::test_real_docker_python \
+tests/test_shell_execution.py::test_real_docker_shell
+```
+
+IMAGE 为已有 `sha256:fd0f71887cde3d48ca3d8c502a12ca21b8aa87d23df9b9720f76252003dc17c4`。结果分别为 **113 passed、2 deselected、6 warnings**（36.08 秒）及 **2 passed**（8.50 秒）。真实存储覆盖健康就绪、官方 checkpoint、会话重建、知识索引/检索/删除及失败边界、归属、RAG 引用、上下文压缩、知识入库审批与长期记忆/Shell 审批恢复；聊天及 embedding 均为确定性替身。6 条 warning 为既有研究子 Agent durability 提示。
+
+已知限制：macOS / Python 3.13.3 中 Milvus gRPC 初始化与 Docker 子进程共存存在输出污染，尚未修复，不能宣称单进程全量通过或真实服务组合输出纯净性已验收。下一项明确工作是修复并回归此组合问题。没有真实模型或语义检索质量评估。本轮仅更新验收文档；Ruff、格式及 `git diff --check` 通过，临时 PG/Milvus 容器和匿名卷已清理，原业务容器保留，未提交或推送。
+
+## M6.6 / M6.7：补齐 PostgreSQL 集成验收（2026-12-02）
+
+用户选择补齐长期记忆、Shell 审批的真实存储验收。本次仅增强测试，不修改产品行为、依赖或迁移。
+
+### 长期记忆
+
+强化已有真实 PG 用例：关闭原连接池后重建 MemoryService，验证读取、搜索、所有者隔离及固定 ID 复用；pending 审批在新连接池、官方 saver、图和 Service 中调用启动恢复后批准/拒绝。批准后的固定 memory_id 可在新会话经真实 Agent 工具读取，删除后再次查询返回无记忆。默认不使用真实模型。
+
+### Shell 审批
+
+新增三个真实 PG 用例，分别覆盖批准、拒绝和过期。原连接池关闭后从持久化 pending 中断恢复，批准执行一次，拒绝/过期不执行；再次关闭并重建资源，重复决定仍返回 409（过期为 410），不重放工具，公开历史仅包含最终成功轮次。SSE 不包含命令或工具原始输出。
+
+PG 审批用例使用 RecordingRunner 计数验证执行次数；真实 Docker 隔离由同次回归的既有 Shell/Python 专项独立验证，不将两者描述为单个真实容器跨重启执行用例。重建通过 HTTP 测试装配创建新连接池、saver、图和 Service，非实际杀进程重启。
+
+### 验证结果
+
+本机独立临时 PostgreSQL 17 容器，数据库 myagent_acceptance，使用随机本机端口 49270；未连接业务 PostgreSQL/Milvus，未拉取镜像。先执行 `DATABASE_URL=postgresql://postgres@127.0.0.1:49270/myagent_acceptance .venv/bin/alembic upgrade head`，0001–0005 全部通过。
+
+完整回归命令（IMAGE 为本机已有可信沙箱完整镜像 ID，非自动选择）：
+
+```sh
+MYAGENT_TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:49270/myagent_acceptance \
+MYAGENT_TEST_SHELL_IMAGE="$IMAGE" MYAGENT_TEST_PYTHON_IMAGE="$IMAGE" .venv/bin/pytest -q
+```
+
+实际 IMAGE 为 `sha256:fd0f71887cde3d48ca3d8c502a12ca21b8aa87d23df9b9720f76252003dc17c4`。结果 **102 passed、13 skipped、6 warnings**（16.38 秒）。13 项因未配置独立 Milvus 跳过，6 条为既有研究子 Agent durability 警告。初次专项为 16 passed / 1 failed：过期测试仅回写 expires_at 违反 expires_at > created_at 约束；修正测试数据为创建 16 分钟前、到期 1 分钟前后，全量通过，未放宽断言或修改产品。
+
+Ruff、格式检查和 `git diff --check` 通过。验收后删除本次临时 PG 容器及其匿名卷。没有真实模型调用，未承诺多进程并发或副作用恰好一次；未提交或推送。
+
+## M6.7：经审批的隔离 Shell（2026-12-02）
+
+用户确认采用建议：经审批在一次性禁网容器执行 Shell，读取本人文本副本并返回输出。验收：原样批准前不执行，拒绝/重复决定/过期或 checkpoint 不匹配不能执行；输入所有者、路径与摘要核验；命令及工具原始输出不投影到 SSE；失败、超量、超时和取消清理容器。
+
+新增 ShellExecution、ShellService、ShellRunner 与 run_shell 工具，core 通过独立 SHELL_SANDBOX_IMAGE 注入。复用官方 HITL、现有审批接口和 action JSONB、单轮一次提案及剩余预算。ShellRunner 复用 PythonRunner 的容器约束与输入副本，引导后 exec /bin/sh；镜像必须含 Python3 与 /bin/sh，无宿主 Shell 回退、挂载或联网，不自动拉取镜像。结果仅 stdout/stderr，持久化仍需后续文件写审批，无新依赖或迁移。
+
+真实持续输出用例观察到 PythonRunner 在取消后 process.wait 等待未消费管道而卡住；修复为终止后 communicate 排空管道，Python 专项与全量回归均通过。
+
+实际验证：
+
+- `MYAGENT_TEST_SHELL_IMAGE=<本地可信镜像完整ID> MYAGENT_TEST_PYTHON_IMAGE=<同一镜像ID> .venv/bin/pytest -q`：**90 passed、22 skipped、6 warnings**（15.28 秒）。Shell 新增 6 项，包含官方图 HTTP/SSE 批准/拒绝与重复决定、过期/checkpoint 绑定、输入归属/摘要/路径、真实 Docker。Docker 验证管道处理 UTF-8 文本、UID、无宿主目录/socket/模型密钥、只读根目录、禁网、非零退出、持续输出超量、超时/取消，最后确认无 myagent-python- 测试容器。
+- `.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`：通过，85 个 Python 文件；`git diff --check` 通过。
+
+验证使用本机已有 wechatopenai/weknora-sandbox 完整镜像 ID，不拉取镜像、不访问部署方业务存储。22 个存储集成用例因未配置独立 PG/Milvus 跳过；6 条警告为既有子 Agent durability 提示。聊天模型为确定性替身，未验证真实模型命令规划质量或本次 Shell 的真实 PG 重建恢复。部署配置未启用；仍单进程单 worker、现有迁移 head 0005。保留已有改动，未提交或推送。
+
+## M6.6：明确记忆与写入审批（2026-12-02）
+
+用户要求新增长期记忆模块，并选择“明确记忆＋写入审批”。验收：所有者明确保存偏好与事实，跨会话读取；HTTP CRUD/分页字面查询；Agent 原样提案审批前不写、批准/拒绝/过期/重复决定；可信 owner 隔离；删除后后续查询不可见，说明历史/checkpoint/审批副本边界。无自动提取、语义索引或子 Agent 记忆授权。
+
+按既有分层新增 memory Controller/Router/Service/Repo/Model/View，core 注入，Agent 使用 remember/recall_memories 可调用适配。0005 增加独立 memories 表；审批沿用 action JSONB 与 document_id 预分配 memory_id。没有新依赖或配置，不修改部署库，不提交或推送。
+
+实际验证：
+
+- `MYAGENT_TEST_DATABASE_URL=<本轮独立 PostgreSQL> .venv/bin/pytest -q`：**92 passed、14 skipped**（10.57 秒）。新增 tests/test_memories.py 共 8 项，覆盖真实 HTTP SSE/官方图暂停、批准/拒绝、到期、重复决定与隐私；HTTP 输入、查询/分页、查看/删除、双用户隔离和真实 Bearer 拒绝；跨会话读取及删除后再次读取。
+- 独立 PostgreSQL 17 上 `DATABASE_URL=<本轮独立 PG> .venv/bin/alembic upgrade head`：0001–0005 全部成功；`downgrade 0004` → `upgrade head`：成功。新增 PG 专项验证记忆持久化、字面查询（含 %_）、固定 ID 复用，以及 pending 审批在全新连接池/saver/图/Service 中批准/拒绝与重复决定。
+- `.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`（81 个文件）、`git diff --check`：通过。
+
+聊天为确定性替身，未消费真实模型额度，未评估提取/读取遵循质量。14 个跳过项需要独立 Milvus 或 Python 沙箱镜像；已有子 Agent 的 6 条 LangGraph UserWarning 保留，未屏蔽。本次初次受限沙箱实时 HTTP 测试因端口权限失败，在允许本机端口环境完整重跑通过。临时 PG 使用本机已有镜像、不拉取镜像，验收后删除本轮容器与匿名卷；不访问本地业务数据。
+
+部署需显式迁移至 0005。删除只撤回记忆表数据，不清除历史、checkpoint、审批快照、备份或在途模型上下文；批准保存可能先于最终问答成功，应查询结果而非盲目重发。Shell、扩容和检索质量增强仍待具体需求。
+
+## M6.5：知识研究子 Agent（2026-12-02）
+
+用户选择子 Agent，并确认首个任务为知识研究与资料整理。采用官方 create_agent + 工具封装模式，research_knowledge 只传任务，不传父消息历史；每次独立消息，无子图 checkpoint，无递归委派。仅登记 search_knowledge/read_document，复用可信 owner_id、会话知识范围和知识 Service。主子 Agent 使用同一模型与本轮 context，模型调用计入原 20 次预算，执行受原 120 秒期限与取消控制；研究证据进入原 evidence，最终引用和历史继续由 SessionService 校验和提交。无新增 HTTP 接口、依赖、迁移或配置。
+
+SSE 只公开 research_knowledge 开始/完成，研究员消息按官方 lc_agent_name 过滤；任务参数、检索正文和中间报告不投影到事件。最终报告最长 20000 字符，拒绝未知引用、空结果和工具错误。错误沿现有 HTTP/SSE 契约失败，不回退成功。
+
+验证：`.venv/bin/pytest -q`：**78 passed、20 skipped**（7.55 秒）；新增 7 项测试覆盖真实 HTTP SSE 隐私、引用/历史、独立消息、范围拒绝、伪造引用、主子共享预算、超时与取消/锁释放。`.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`（72 文件）通过。未配置独立 PG/Milvus 和 Docker 专项镜像，因此相关用例跳过；未调用真实模型，未验证新增委派在真实 PG 上的保存与审批后恢复。
+
+当前 LangGraph 的无 checkpoint 子图继承父 sync 持久化模式会触发缺失 future 异常，调用时显式指定 durability="async" 避免；依赖因此产生 6 条“无 checkpointer 时 durability 无效果”的 UserWarning，未屏蔽。未修改依赖或访问私有配置。未提交、推送，原有改动保留。
+
+## M6.4：隔离 Python 与文件处理（2026-12-02）
+
+用户确认运行 Python 脚本和文件处理，采用隔离执行。验收：原样审批前不执行，拒绝和重复决定不执行；指定本人文本输入文件并核对摘要；一次性禁网容器、非 root、只读根目录、不挂载宿主数据、资源和输出限制；成功结果返回模型，超时/取消/超量清理容器。复用官方 HITL、既有审批接口和本轮预算，无迁移。文件处理采用临时副本，结果 print 返回，持久化沿用下一轮文件写审批。服务端固定镜像 ID，未配置不登记，无宿主回退。
+
+验证：`MYAGENT_TEST_PYTHON_IMAGE=sha256:<本机已有镜像ID> .venv/bin/pytest -q`：**72 passed、19 skipped**（9.67 秒）。19 项跳过为未配置独立 PG/Milvus；未使用本地业务存储替代测试库。新增 HTTP 官方图审批批准/拒绝、SSE 不投影脚本与输出、重复决定；业务输入所有者/摘要/路径边界；真实 Docker 验证文本求和、UID、根目录只读、无宿主路径/socket/模型密钥、禁网、脚本异常、输出超量、超时、取消和无遗留容器。使用已有 wechatopenai/weknora-sandbox 镜像的完整本地 ID，容器 Python 3.12.16，未拉取镜像。聊天均为脚本替身，未消费真实模型额度；新增审批未单独验证真实 PG 重建。
+
+`.venv/bin/ruff check .`、`.venv/bin/ruff format --check .` 和 `git diff --check` 通过。初次测试的模型替身缺少 target/content 必填字段已修正；本机 SSE 端口限制后在允许本机端口环境重跑完整回归。新增实现/配置/README/规格/架构/计划均已同步；未启用本地部署配置、未提交或推送，保留原有修改。任意 Shell 接口、二进制文件导出与长期运行任务仍未实现。
+
+## M6.3：经审批的隔离文件写工具（2026-12-02）
+
+用户选择先实现其他写工具或 Shell，并要求参考本地 WeKnora。本轮落实其他写工具：参考 sandbox_write.go 的 overwrite/append 与输出约束、service_file.go 的审批和原文件保护，增加 write_sandbox_file 与 read_sandbox_file。Shell、脚本执行和文件删除继续待实现，不将整个候选项标为完成。
+
+验收行为：未批准不写；所有者原样批准或拒绝；每轮一个写提案；一次消费；覆盖/追加检查 expected_sha256；专用 FILE_OUTPUT_ROOT 按所有者隔离，仅单层普通文本文件；拒绝路径穿越、链接、隐藏/凭据文件；输出正文不进入 SSE 工具事件。复用现有官方 HITL、审批查看/HTTP resume 和 action JSONB，无新迁移。文件写入与最终问答非原子，失败不能自动重放。
+
+验证：`.venv/bin/ruff check .`、`.venv/bin/ruff format --check .`；允许本机临时端口执行 `.venv/bin/pytest -q`，**68 passed、19 skipped**。本轮新增 test_file_write.py，包含真实图 HTTP 批准/拒绝与重复决定、真实 HTTP SSE 隐私与重建图/Service 的审批恢复、文件摘要/追加/所有者隔离/链接与大小边界。重建恢复使用持久化替身；未配置独立 PG/Milvus，19 个存储集成测试跳过，未调用真实模型，未自动启用部署目录。既有部署文件与 uv.lock 修改保留，未提交或推送。
+
+## 本地端到端验收（2026-12-02，已通过）
+
+### 有效凭据与真实链路验收
+
+用户提供新密钥并要求继续后，更新本地被忽略的 .env 中聊天/embedding 密钥，保持 600 权限；.env.client 仍为 600。原配置模型无需切换：deepseek-ai/DeepSeek-V4-Flash 最小聊天成功，Qwen/Qwen3-Embedding-8B 返回 4096 维向量，与配置一致。此前单独验证的 Qwen/Qwen3-VL-Embedding-8B 也返回 4096 维，本轮应用继续使用原文本 embedding 模型。
+
+执行临时脚本 `.venv/bin/python /private/tmp/myagent_e2e.py`，通过 127.0.0.1:18000 单 worker uvicorn、真实 SiliconFlow 聊天/embedding、PostgreSQL 17、官方 checkpoint 和 Milvus 2.6.11 完成以下验收：
+
+- 就绪检查三项 ok；普通问答 SSE start → 多段 delta → done，公开历史保存两条消息。首段约 52.16 秒到达，总计 54.40 秒。
+- Agent 真实生成文本知识提案，JSON 返回 202；所有者查看 pending 审批。批准前固定 document_id 查询 404，公开历史为空，未提前写入。
+- 批准后 SSE 工具执行并以 done 结束，首段约 4.11 秒，总计 6.07 秒；重复批准返回 409。文档状态 ready，真实向量检索命中同一文档。
+- 后续真实 Agent 知识问答调用检索工具，SSE 以 done 结束，首段约 37.34 秒，总计 39.09 秒；返回 1 条引用，与公开历史一致。
+- 停止临时 HTTP 服务后，以新进程和应用生命周期重建连接池/图/saver，通过 HTTP ASGITransport 查询历史与文档。历史保留 4 条消息、文档仍 ready，回答包含发布时刻、负责人、备份要求和引用。
+
+临时 HTTP 服务已停止，存储容器保持运行；保留本轮两项会话、一项验收知识库及文档供核对。脚本在临时目录，凭据与会话全文未写入仓库。此次是本地真实模型/存储链路验收，不代表全面语义质量或性能评估；普通问答首段延迟较高，未修改超时或添加重试。本轮没有产品代码改动，不重复上一轮已通过的 64 passed / 19 skipped 回归。此前 401 阻塞已解除；其他候选 M6 能力仍待具体需求。
+
+### 继续验收与配置隔离修复（2026-12-02）
+
+用户追加要求核查聊天与 embedding 密钥：应用实际读取值均与本地 .env 对应项一致，无同名进程环境覆盖、无首尾空白，两客户端使用同一密钥。地址均为 https://api.siliconflow.cn/v1，Bearer 认证方式与官方文档一致。绕过 LangChain，直接通过 HTTPX 请求 GET /models、POST /chat/completions、POST /embeddings，三项均返回 401、code 30014、Token is invalid.，无重定向；再用项目 SDK 工厂调用聊天与 embedding，均为认证异常 401。确认当前配置的密钥被该端点拒绝，尚不能认定凭据有效；未修改或输出密钥。
+
+再次使用当前本地配置进行最小真实聊天与 embedding 请求，两者仍返回 401（AuthenticationError），未切换模型，真实问答、审批和检索验收继续受阻，尚未确认真实向量维度。
+
+已定位上次四项默认测试失败：单独运行 Settings(_env_file=None) 无配置；导入 pymilvus 后，其 settings 模块的 load_dotenv() 将仓库 .env 注入 os.environ，使后续 Settings 从环境读取本地部署参数。新增 tests/conftest.py，在测试收集前设置 python-dotenv 官方 PYTHON_DOTENV_DISABLED 开关，阻止依赖的隐式加载；保留 Settings 显式 dotenv 文件读取和环境优先测试，不改变应用配置或原断言。
+
+修复后允许本机临时 HTTP 端口执行 `.venv/bin/pytest -q`：**64 passed、19 skipped**（6.13 秒）；未配置隔离测试存储，集成用例跳过，未将本地业务存储用作集成测试库。`.venv/bin/ruff check .`、`.venv/bin/ruff format --check .` 通过（61 个文件）。初次受限沙箱回归的端口权限失败不计为通过。下一步需有效模型凭据，随后继续真实问答与知识入库审批验收；其余候选 M6 能力未展开。
+
+继续执行部署准备后的真实问答/审批验收。使用临时单 worker HTTP 服务（127.0.0.1:18000），真实 PostgreSQL、checkpoint、Milvus 就绪检查全部 ok，创建会话成功。首轮真实聊天 SSE 返回 start → error（upstream_failed），未产生 delta/done。以相同客户端配置分别做最小聊天和 embedding 调用，均返回 401 `Token is invalid`：聊天模型 deepseek-ai/DeepSeek-V4-Flash，embedding 为 Qwen/Qwen3-Embedding-8B。用户随后提供密钥，已更新本地 .env 中聊天与 embedding 配置并保持权限 600；核对实际读取值与本地一致、无进程环境覆盖后，最小聊天及 embedding 调用仍均为 401 `Token is invalid`。需在 SiliconFlow 控制台确认密钥状态或提供新建的有效密钥后继续，未切换模型。
+
+本轮未进入知识提案、批准、入库、真实检索和引用验收，4096 维真实输出仍未确认。未创建验收知识库或文档；保留首轮失败会话（needs_recovery），不作为成功历史。临时 HTTP 服务已停止，存储保持原状。验收脚本仅放临时目录，未将凭据或会话全文写入仓库。
+
+检查：`.venv/bin/ruff check .` 与 `.venv/bin/ruff format --check .` 通过（60 个文件）。允许本机端口后 `.venv/bin/pytest -q` 得到 60 passed、19 skipped、4 failed；失败为 test_auth_unconfigured_and_openapi、test_models_require_explicit_configuration、test_health_without_storage_or_model_keys、test_knowledge_validation_and_bounded_stream，均表现为预期无配置的 Settings(_env_file=None) 仍获得本地配置。清除子进程对应环境变量、改从临时目录执行均复现，原因尚未确认，未修改断言或应用实现。初次沙箱执行因禁止本机端口中止，不计为通过。下一步先修复有效模型凭据，再继续真实端到端验收；默认测试的配置隔离问题需另行定位。
+
+## 本地部署准备（2026-12-02）
+
+用户授权先执行基础环境准备。检查本机 Docker 镜像后，使用已有 `postgres:17-alpine` 与 `milvusdb/milvus:v2.6.11`，新增 `compose.yaml` 和内嵌 etcd 配置；创建 myagent 专属容器、网络和持久卷，不复用其他项目数据。端口仅绑定 127.0.0.1：PostgreSQL 55432、Milvus 19530/9091。Milvus 采用官方 standalone 内嵌 etcd/本地存储配置，无需额外 MinIO。
+
+本地被 Git 忽略的 `.env` 配置 SiliconFlow `/v1`、指定聊天/embedding 模型、4096 维 embedding、随机数据库密码及 token 摘要映射，启用仓库运行时技能；原始客户端 token 单独保存在 `.env.client`，两文件权限均为 600。Reranker 模型名仅保留在本地配置，当前应用不读取或调用。
+
+实际验证：`uv sync --locked --group migration` 成功；`docker compose up -d --wait --wait-timeout 150` 两容器 healthy；通过 Python 从 Settings 向子进程传入 DATABASE_URL 执行 `.venv/bin/alembic upgrade head`、`alembic current`，结果为 `0004 (head)`；`.venv/bin/python -m scripts.init_checkpoint` 成功。真实应用生命周期配合 HTTPX ASGITransport 验证 `/health`、`/health/ready` 均为 200，postgres/checkpoint/milvus 均为 ok；未认证创建会话 401，使用本地 token 创建会话 201。验证保留一项空会话，无模型请求。
+
+本轮未调用真实聊天、embedding 或 reranker API，4096 维按模型规格配置、尚未通过真实输出确认；未执行完整回归或第二步端到端问答/审批验收。存储容器保持运行，HTTP 服务按 README 单 worker 命令启动。既有 uv.lock 修改保留，未提交或推送。
 
 M4 已完成固定会话知识范围、Agent 搜索/邻近补读和引用持久化。用户已确认并完成 M5 技能/压缩、M6.1 认证/归属；随后确认 M6.2 Agent 文本知识入库审批，本次实现暂停、所有者决定、过期与持久化恢复。下列未勾选任务均未实现。已确认使用 FastAPI + LangChain、PostgreSQL 业务数据库、Milvus RAG 向量数据库。架构按最新约定分层：Router 管路由，Controller 只校验参数，Service 管业务并调用独立 Agent 与 Repo，Repo 管简单存储操作，Model 只定义数据结构；所有新增逻辑必须遵守。
 
@@ -258,13 +427,16 @@ M1–M4 完成后才验收建议的 Agent / RAG 首版；完成某个前置阶�
 
 验收：选定能力可通过 HTTP 观察；压缩后保留任务约束与必要证据。
 
-## M6：权限扩展、审批与高级 Agent（M6.1/M6.2 已完成，其余候选）
+## M6：权限扩展、审批与高级 Agent（M6.1–M6.7 已完成，其余候选）
 
 - [x] M6.1：调用者认证、会话归属和知识库访问控制；固定身份与资源所有者隔离，不包含文件系统隔离、共享角色或多实例。
 - [x] M6.2：Agent 文本知识入库采用官方 HITL 与 HTTP resume，定义所有者审批、15 分钟过期、重复/并发决定和待审批重建恢复。
-- [ ] 其他写工具及 Shell：明确业务需求与权限，Shell 另需执行隔离。
-- [ ] 有实际任务后引入 task 工具和子 Agent，验证上下文、工具权限与调用预算。
-- [ ] 明确长期记忆的范围、查询/删除与隐私策略，区分 checkpoint、公开历史、RAG 知识和长期记忆。
+- [x] M6.3：隔离文本文件创建、覆盖与追加，复用所有者审批和 HTTP 恢复。
+- [x] M6.4：经审批在一次性 Docker 中运行 Python，处理本人文本文件副本。
+- [x] M6.7：经审批的隔离 Shell，支持本人文本输入副本与命令输出，沿用一次性禁网容器。
+- [ ] 宿主项目命令、更多文件管理能力按具体用途另行确认。
+- [x] M6.5：知识研究子 Agent，通过 research_knowledge 委派只读检索与资料整理，共享本轮预算。
+- [x] M6.6：明确偏好/事实记忆，经审批写入、本人跨会话读取、HTTP 查询/删除；区分 checkpoint、历史、RAG 及副本保留边界。
 - [ ] 有扩容需求后再设计跨进程并发控制与中断恢复，验证后才支持多 worker/多实例。
 - [ ] 检索质量有明确不足后评估混合检索/BM25、reranker 或 query rewrite；各项独立验收，不静默回退。
 

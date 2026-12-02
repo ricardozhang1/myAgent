@@ -35,4 +35,8 @@ class KnowledgeContext:
     model_calls: int = 0
     owner_id: UUID | None = None
     write_requested: bool = False
+    approved_memory: dict | None = None
     approved_import: dict | None = None
+    approved_python: dict | None = None
+    approved_shell: dict | None = None
+    approved_file_write: dict | None = None

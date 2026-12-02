@@ -15,6 +15,31 @@ from app.main import create_app
 pytestmark = pytest.mark.integration
 
 
+@pytest.mark.parametrize("kind", ["python", "shell"])
+async def test_docker_output_with_active_milvus(kind):
+    from app.runners.python_runner import PythonRunner
+    from app.runners.shell_runner import ShellRunner
+
+    settings = storage_settings()
+    image = os.environ.get(f"MYAGENT_TEST_{kind.upper()}_IMAGE")
+    if not image:
+        pytest.skip("需要显式配置可信本地 Docker 镜像")
+    client = AsyncMilvusClient(uri=str(settings.milvus_uri), timeout=10)
+    try:
+        await client.list_collections()
+        runner = PythonRunner(image) if kind == "python" else ShellRunner(image)
+        script = (
+            "import os; os.write(1, b'OUT'); os.write(2, b'ERR')"
+            if kind == "python"
+            else "printf OUT; printf ERR >&2"
+        )
+        assert await runner.run(script, {}) == {"exit_code": 0, "output": "OUTERR"}
+        # 启动子进程不应破坏宿主原有 gRPC 客户端。
+        await client.list_collections()
+    finally:
+        await client.close()
+
+
 def storage_settings():
     pg = os.environ.get("MYAGENT_TEST_DATABASE_URL")
     milvus = os.environ.get("MYAGENT_TEST_MILVUS_URI")
